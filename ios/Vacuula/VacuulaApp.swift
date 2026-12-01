@@ -332,6 +332,79 @@ struct RobotArtwork: View {
     }
 }
 
+private struct AddressProbe {
+    var failed: Bool
+    var name: String
+    var version: String
+    var timezone: String?
+    var detail: String
+}
+
+struct SavedAddressField: View {
+    @EnvironmentObject private var store: AppStore
+    let kind: SavedServerAddresses.Kind
+    @State private var draft = ""
+    @State private var loaded = false
+    @State private var checking = false
+    @State private var probe: AddressProbe?
+
+    var body: some View {
+        Group {
+            TextField("vacuula.local or 192.168.1.100", text: $draft)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .accessibilityLabel(kind == .home ? "Home address" : "VPN address")
+                .accessibilityIdentifier("saved-address-\(kind.rawValue)")
+                .onSubmit { Task { await check() } }
+            Button(checking ? "Checking…" : "Check \(kind.title)") { Task { await check() } }
+                .disabled(store.demo || checking)
+                .accessibilityIdentifier("check-saved-address-\(kind.rawValue)")
+            if let probe {
+                if probe.failed {
+                    Text(probe.detail)
+                        .font(.subheadline)
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("saved-address-\(kind.rawValue)-error")
+                } else {
+                    LabeledContent("Name", value: probe.name)
+                    LabeledContent("Version", value: probe.version)
+                    if let timezone = probe.timezone, !timezone.isEmpty {
+                        LabeledContent("Time zone", value: timezone)
+                    }
+                }
+            }
+        }
+        .onAppear {
+            guard !loaded else { return }
+            loaded = true
+            draft = store.savedAddresses.text(kind)
+        }
+        .onChange(of: draft) { _, newValue in
+            guard loaded else { return }
+            store.updateSavedAddress(kind, text: newValue)
+            probe = nil
+        }
+    }
+
+    private func check() async {
+        let submitted = draft
+        store.updateSavedAddress(kind, text: submitted)
+        checking = true
+        probe = nil
+        defer { checking = false }
+        do {
+            let info = try await store.probeSavedAddress(kind)
+            let origin = try store.savedAddresses.origin(kind)
+            guard draft == submitted else { return }
+            probe = AddressProbe(failed: false, name: origin.host ?? "Vacuula Server", version: info.version, timezone: info.timezone, detail: "")
+        } catch {
+            guard draft == submitted else { return }
+            probe = AddressProbe(failed: true, name: "", version: "", timezone: nil, detail: error.localizedDescription)
+        }
+    }
+}
+
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.openURL) private var openURL
@@ -363,6 +436,14 @@ struct SettingsView: View {
                 if let timezone = store.serverInfo?.timezone { LabeledContent("Time zone", value: timezone) }
                 Button("Find another server", systemImage: "network") { store.findServers() }.disabled(store.pending != nil || store.demo)
                 if !store.demo, let url = store.server?.origin.appendingPathComponent("web") { Link(destination: url) { Label("Open web app", systemImage: "safari") } }
+            }
+            Section {
+                SavedAddressField(kind: .home)
+                SavedAddressField(kind: .vpn)
+            } header: { Text("Saved addresses") } footer: {
+                Text(store.demo
+                    ? "Saved on this iPhone. Demo stores the addresses and does not contact them."
+                    : "Saved on this iPhone. Check confirms that a Vacuula server answers. It does not change the connected server and does not set up a VPN. Either address can be left empty.")
             }
             if let robot = store.robot {
                 Section("Robot") {

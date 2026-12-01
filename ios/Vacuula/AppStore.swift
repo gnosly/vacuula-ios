@@ -11,6 +11,7 @@ final class AppStore: ObservableObject {
     @Published var candidateErrors = [String: String]()
     @Published var server: ServerIdentity?
     @Published var serverInfo: ServerInfo?
+    @Published var savedAddresses = SavedServerAddresses()
     @Published var robots = [Robot]()
     @Published var selectedID: String?
     @Published var state: RobotState?
@@ -66,6 +67,7 @@ final class AppStore: ObservableObject {
         demo = ProcessInfo.processInfo.arguments.contains("--demo")
         readOnly = ProcessInfo.processInfo.arguments.contains("--read-only")
         mapRotation = MapRotation.load(defaults: defaults)
+        savedAddresses = SavedServerAddresses.load(defaults: defaults)
     }
     var robot: Robot? { robots.first { $0.id == selectedID } }
     var api: VacuulaAPI? { demo ? nil : server.map { VacuulaAPI(origin: $0.origin) } }
@@ -382,6 +384,18 @@ final class AppStore: ObservableObject {
             if !(await connect(target)), !Task.isCancelled { connection = .choose }
         }
     }
+    func updateSavedAddress(_ kind: SavedServerAddresses.Kind, text: String) {
+        savedAddresses = savedAddresses.setting(kind, text: text)
+        savedAddresses.save(defaults: defaults)
+    }
+
+    /// Confirms one saved address. Leaves the connected server unchanged.
+    func probeSavedAddress(_ kind: SavedServerAddresses.Kind) async throws -> ServerInfo {
+        if demo { throw ClientError.message("Demo stores addresses and does not contact a server.") }
+        let origin = try savedAddresses.origin(kind)
+        return try await VacuulaAPI(origin: origin).server()
+    }
+
     func manual(_ text: String) {
         guard !demo else { return }
         do {
