@@ -368,9 +368,6 @@ struct RobotArtwork: View {
 
 private struct AddressProbe {
     var failed: Bool
-    var name: String
-    var version: String
-    var timezone: String?
     var detail: String
 }
 
@@ -384,29 +381,24 @@ struct SavedAddressField: View {
 
     var body: some View {
         Group {
-            TextField("vacuula.local or 192.168.1.100", text: $draft)
-                .keyboardType(.URL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .accessibilityLabel(kind == .home ? "Home address" : "VPN address")
-                .accessibilityIdentifier("saved-address-\(kind.rawValue)")
-                .onSubmit { Task { await check() } }
+            LabeledContent(kind.title) {
+                TextField("vacuula.local or 192.168.1.100", text: $draft)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .multilineTextAlignment(.trailing)
+                    .accessibilityIdentifier("saved-address-\(kind.rawValue)")
+                    .onSubmit { Task { await check() } }
+            }
+            .accessibilityLabel(kind == .home ? "Home address" : "VPN address")
             Button(checking ? "Checking…" : "Check \(kind.title)") { Task { await check() } }
                 .disabled(store.demo || checking)
                 .accessibilityIdentifier("check-saved-address-\(kind.rawValue)")
             if let probe {
-                if probe.failed {
-                    Text(probe.detail)
-                        .font(.subheadline)
-                        .foregroundStyle(.red)
-                        .accessibilityIdentifier("saved-address-\(kind.rawValue)-error")
-                } else {
-                    LabeledContent("Name", value: probe.name)
-                    LabeledContent("Version", value: probe.version)
-                    if let timezone = probe.timezone, !timezone.isEmpty {
-                        LabeledContent("Time zone", value: timezone)
-                    }
-                }
+                Text(probe.detail)
+                    .font(.subheadline)
+                    .foregroundStyle(probe.failed ? Color.red : Color.secondary)
+                    .accessibilityIdentifier(probe.failed ? "saved-address-\(kind.rawValue)-error" : "saved-address-\(kind.rawValue)-ok")
             }
         }
         .onAppear {
@@ -428,13 +420,12 @@ struct SavedAddressField: View {
         probe = nil
         defer { checking = false }
         do {
-            let info = try await store.probeSavedAddress(kind)
-            let origin = try store.savedAddresses.origin(kind)
+            _ = try await store.probeSavedAddress(kind)
             guard draft == submitted else { return }
-            probe = AddressProbe(failed: false, name: origin.host ?? "Vacuula Server", version: info.version, timezone: info.timezone, detail: "")
+            probe = AddressProbe(failed: false, detail: "Reachable")
         } catch {
             guard draft == submitted else { return }
-            probe = AddressProbe(failed: true, name: "", version: "", timezone: nil, detail: error.localizedDescription)
+            probe = AddressProbe(failed: true, detail: error.localizedDescription)
         }
     }
 }
@@ -462,26 +453,22 @@ struct SettingsView: View {
             } header: { Text("Maps") } footer: {
                 Text("Choose the orientation that matches how you think of your rooms. Applies to all maps on this device.")
             }
-            Section("Server") {
+            Section {
                 LabeledContent("Name", value: store.server?.name ?? "Vacuula Server")
                     .accessibilityIdentifier("server-name")
-                LabeledContent("Address", value: store.server?.origin.host ?? "—")
-                if let route = store.activeRoute {
-                    LabeledContent("Route", value: route == .home ? "Home" : "VPN")
-                        .accessibilityLabel(route == .home ? "Connected at home" : "Connected over VPN")
-                }
+                LabeledContent("Connected", value: connectedServer)
+                    .accessibilityLabel(store.activeRoute == .vpn ? "Connected over VPN" : "Connected at home")
+                    .accessibilityIdentifier("connection-route")
                 if let version = store.serverInfo?.version { LabeledContent("Version", value: version) }
                 if let timezone = store.serverInfo?.timezone { LabeledContent("Time zone", value: timezone) }
-                Button("Find another server", systemImage: "network") { store.findServers() }.disabled(store.pending != nil || store.demo)
-                if !store.demo, let url = store.server?.origin.appendingPathComponent("web") { Link(destination: url) { Label("Open web app", systemImage: "safari") } }
-            }
-            Section {
                 SavedAddressField(kind: .home)
                 SavedAddressField(kind: .vpn)
-            } header: { Text("Saved addresses") } footer: {
+                Button("Find another server", systemImage: "network") { store.findServers() }.disabled(store.pending != nil || store.demo)
+                if !store.demo, let url = store.server?.origin.appendingPathComponent("web") { Link(destination: url) { Label("Open web app", systemImage: "safari") } }
+            } header: { Text("Server") } footer: {
                 Text(store.demo
                     ? "Saved on this iPhone. Demo stores the addresses and does not contact them."
-                    : "Saved on this iPhone. Check confirms that a Vacuula server answers. It does not change the connected server and does not set up a VPN. Either address can be left empty.")
+                    : "Home is tried first, then the VPN address. Check confirms that an address answers and does not switch the connection. The app does not set up a VPN.")
             }
             if let robot = store.robot {
                 Section("Robot") {
@@ -491,11 +478,20 @@ struct SettingsView: View {
                 }
             }
             Section {
-                Text("Vacuula connects directly to a server on the local network. Keep iPhone on the same Wi-Fi network as the server.")
+                Text("Allow local network access so Vacuula can find the server at home. A saved VPN address is used when you are away.")
                     .foregroundStyle(.secondary)
                 Button("Open app settings") { openURL(URL(string: UIApplication.openSettingsURLString)!) }
             } header: { Text("Local network") }
             Section { LabeledContent("App version", value: "\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0") (\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"))") }
         }.navigationTitle("Settings")
+    }
+
+    private var connectedServer: String {
+        let host = store.server?.origin.host ?? "—"
+        switch store.activeRoute {
+        case .home: return "Home · \(host)"
+        case .vpn: return "VPN · \(host)"
+        case nil: return host
+        }
     }
 }
