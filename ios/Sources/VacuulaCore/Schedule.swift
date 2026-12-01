@@ -70,3 +70,91 @@ extension VacuulaAPI {
         return try JSONDecoder().decode(Envelope.self, from: await data(["robot", robot.id, "command"], payload: ["ability": "scheduling.show"], timeout: 40)).body
     }
 }
+
+/// One weekly Gen3 event. The robot stores a single day, a power mode and an optional room.
+public struct Gen3ScheduleEvent: Codable, Equatable, Sendable {
+    public var day: Int
+    public var startTime: String
+    public var mode: Int
+    public var boundaryId: String?
+    public init(day: Int, startTime: String, mode: Int, boundaryId: String? = nil) {
+        self.day = day; self.startTime = startTime; self.mode = mode; self.boundaryId = boundaryId
+    }
+    public var dayTitle: String {
+        ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][safe: day] ?? "Day"
+    }
+    public var modeTitle: String { mode == 2 ? "Normal" : "Eco" }
+    public var summary: String { boundaryId == nil ? "\(dayTitle) · \(modeTitle) · Whole home" : "\(dayTitle) · \(modeTitle) · One room" }
+    public func validate() throws {
+        guard (0...6).contains(day) else { throw ClientError.message("Choose a day of the week.") }
+        guard mode == 1 || mode == 2 else { throw ClientError.message("Choose Eco or Normal cleaning.") }
+        let parts = startTime.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts.allSatisfy({ $0.count == 2 && $0.allSatisfy(\.isNumber) }),
+              let hour = Int(parts[0]), let minute = Int(parts[1]), (0...23).contains(hour), (0...59).contains(minute) else {
+            throw ClientError.message("Choose a valid cleaning time.")
+        }
+    }
+    public func payload() throws -> [String: Any] {
+        try validate()
+        var event: [String: Any] = ["mode": mode, "day": day, "startTime": startTime]
+        if let boundaryId, !boundaryId.isEmpty { event["boundaryId"] = boundaryId }
+        return event
+    }
+    public static func sameList(_ lhs: [Gen3ScheduleEvent], _ rhs: [Gen3ScheduleEvent]) -> Bool {
+        lhs.map(normalized).sorted(by: ordered) == rhs.map(normalized).sorted(by: ordered)
+    }
+    private static func normalized(_ event: Gen3ScheduleEvent) -> Gen3ScheduleEvent {
+        var copy = event
+        let parts = event.startTime.split(separator: ":")
+        if parts.count == 2, let hour = Int(parts[0]), let minute = Int(parts[1]) {
+            copy.startTime = String(format: "%02d:%02d", hour, minute)
+        }
+        return copy
+    }
+    private static func ordered(_ lhs: Gen3ScheduleEvent, _ rhs: Gen3ScheduleEvent) -> Bool {
+        (lhs.day, lhs.startTime, lhs.mode, lhs.boundaryId ?? "") < (rhs.day, rhs.startTime, rhs.mode, rhs.boundaryId ?? "")
+    }
+}
+
+public struct Gen3Schedule: Equatable, Sendable {
+    public var enabled: Bool
+    public var events: [Gen3ScheduleEvent]
+    public static func decode(_ data: Data) throws -> Gen3Schedule {
+        struct BoundaryRef: Decodable { let id: String? }
+        struct Event: Decodable {
+            let day: Int
+            let startTime: String
+            let mode: Int
+            let boundaryId: String?
+            let boundary: BoundaryRef?
+        }
+        struct Body: Decodable { let enabled: Bool; let events: [Event]? }
+        struct Envelope: Decodable { let data: Body }
+        let body = try JSONDecoder().decode(Envelope.self, from: data).data
+        let events = (body.events ?? []).map { event in
+            let boundary = event.boundaryId?.isEmpty == false ? event.boundaryId : event.boundary?.id
+            return Gen3ScheduleEvent(day: event.day, startTime: event.startTime, mode: event.mode, boundaryId: boundary?.isEmpty == false ? boundary : nil)
+        }
+        return Gen3Schedule(enabled: body.enabled, events: events)
+    }
+}
+
+private extension Array where Element == String {
+    subscript(safe index: Int) -> String? { indices.contains(index) ? self[index] : nil }
+}
+
+extension VacuulaAPI {
+    public func gen3Schedule(_ robot: Robot) async throws -> Gen3Schedule {
+        guard robot.type == "neato.gen3" else { throw ClientError.message("This schedule belongs to a different robot.") }
+        return try Gen3Schedule.decode(await data(["robot", robot.id, "command"], payload: ["cmd": "getSchedule"], timeout: 40))
+    }
+    public func replaceGen3Schedule(_ robot: Robot, events: [Gen3ScheduleEvent]) async throws {
+        guard robot.type == "neato.gen3" else { throw ClientError.message("This schedule belongs to a different robot.") }
+        let payload = ["cmd": "setSchedule", "params": ["events": try events.map { try $0.payload() }]] as [String: Any]
+        _ = try await data(["robot", robot.id, "command"], payload: payload, timeout: 40)
+    }
+    public func setGen3ScheduleEnabled(_ robot: Robot, _ enabled: Bool) async throws {
+        guard robot.type == "neato.gen3" else { throw ClientError.message("This schedule belongs to a different robot.") }
+        _ = try await data(["robot", robot.id, "command"], payload: ["cmd": enabled ? "enableSchedule" : "disableSchedule"], timeout: 40)
+    }
+}

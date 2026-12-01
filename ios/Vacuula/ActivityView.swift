@@ -9,7 +9,7 @@ struct ActivityView: View {
         List {
             Section {
                 if store.robot?.type != "neato.gen4" {
-                    ContentUnavailableView("Activity isn’t available for this robot", systemImage: "bell.slash")
+                    ContentUnavailableView("Activity isn’t available for this robot", systemImage: "bell.slash", description: Text("Cleaning, maps, history and schedules still work. Notification activity is reported by newer robots."))
                 } else if store.activity.items.isEmpty {
                     if store.activityLoading {
                         ProgressView("Loading activity…")

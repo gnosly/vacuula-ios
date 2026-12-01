@@ -100,6 +100,7 @@ public struct RobotState: Sendable {
         let keys: [(RobotAction, String)] = [(.start, "start"), (.pause, "pause"), (.resume, "resume"), (.stop, gen4 ? "cancel" : "stop"), (.returnToBase, gen4 ? "return_to_base" : "goToBase")]
         var errors = (root["errors"] as? [[String: Any]] ?? []).compactMap { $0["code"] as? String }
         if !gen4, let error = root["error"] as? String, !error.isEmpty, error != "none" { errors.append(error) }
+        if !gen4, let alert = root["alert"] as? String, !alert.isEmpty, alert != "none", !errors.contains(alert) { errors.append(alert) }
         return RobotState(state: state, action: action, battery: (details["charge"] as? Int).map { min(100, max(0, $0)) },
                           docked: details[gen4 ? "is_docked" : "isDocked"] as? Bool ?? false,
                           charging: details[gen4 ? "is_charging" : "isCharging"] as? Bool ?? false,
@@ -178,6 +179,27 @@ public struct Boundary: Decodable, Identifiable, Sendable {
     public let vertices: [[Double]]
     public let enabled: Bool?
     public var isRoom: Bool { type == "polygon" && function == "cleaning" && enabled == true && vertices.count >= 3 && vertices.allSatisfy { $0.count == 2 && $0.allSatisfy { $0.isFinite && (0...1).contains($0) } } }
+    /// Gen3 `getMapBoundaries` returns polygons without a Gen4 `function`. Polylines are no-go lines.
+    public static func decodeGen3Command(_ data: Data) throws -> [Boundary] {
+        struct Envelope: Decodable {
+            struct Body: Decodable { let boundaries: [Item]? }
+            struct Item: Decodable {
+                let id: String
+                let name: String?
+                let color: String?
+                let type: String
+                let function: String?
+                let vertices: [[Double]]
+                let enabled: Bool?
+            }
+            let data: Body
+        }
+        let items = try JSONDecoder().decode(Envelope.self, from: data).data.boundaries ?? []
+        return items.map { item in
+            let function = item.function ?? (item.type == "polyline" ? "nogo" : "cleaning")
+            return Boundary(id: item.id, name: item.name ?? "", color: item.color, type: item.type, function: function, vertices: item.vertices, enabled: item.enabled ?? true)
+        }
+    }
 }
 public struct MapRaster: Decodable, Sendable {
     public let width: Int

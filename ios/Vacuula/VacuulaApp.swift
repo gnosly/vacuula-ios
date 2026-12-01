@@ -369,7 +369,6 @@ struct SettingsView: View {
                     LabeledContent("Name", value: robot.name)
                     LabeledContent("Serial number", value: robot.labelSerial ?? robot.id)
                     LabeledContent("Connection", value: robot.connected ? "Online" : "Offline")
-                    if robot.type == "neato.gen3" { Text("Gen3 support needs hardware validation.").font(.footnote).foregroundStyle(.secondary) }
                 }
             }
             Section {

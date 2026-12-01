@@ -58,4 +58,19 @@ struct ScheduleTests {
         #expect(!draft.matches(saved))
         #expect(!saved.matches(draft))
     }
+    @Test func gen3ScheduleOmitsRoomUnlessOneIsChosen() throws {
+        let home = Gen3ScheduleEvent(day: 1, startTime: "09:05", mode: 1)
+        let room = Gen3ScheduleEvent(day: 6, startTime: "18:30", mode: 2, boundaryId: "kitchen")
+        let homePayload = try home.payload()
+        #expect(homePayload["boundaryId"] == nil)
+        #expect(homePayload["day"] as? Int == 1)
+        #expect(homePayload["mode"] as? Int == 1)
+        #expect(try room.payload()["boundaryId"] as? String == "kitchen")
+        #expect(Gen3ScheduleEvent.sameList([home], [Gen3ScheduleEvent(day: 1, startTime: "9:05", mode: 1)]))
+        #expect(throws: (any Error).self) { try Gen3ScheduleEvent(day: 7, startTime: "09:00", mode: 1).validate() }
+        let decoded = try Gen3Schedule.decode(Data(#"{"data":{"enabled":false,"events":[{"day":1,"startTime":"09:05","mode":1,"boundary":{"id":"kitchen","name":"Kitchen"}}]}}"#.utf8))
+        #expect(!decoded.enabled)
+        #expect(decoded.events.first?.boundaryId == "kitchen")
+        #expect(home.summary.contains("Whole home"))
+    }
 }

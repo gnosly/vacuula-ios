@@ -84,7 +84,9 @@ struct FloorDetailView: View {
                     } else {
                         ForEach(rooms) { room in
                             Button {
-                                if selected.contains(room.id) { selected.remove(room.id) } else { selected.insert(room.id) }
+                                if store.robot?.type == "neato.gen3" {
+                                    selected = selected == Set([room.id]) ? [] : [room.id]
+                                } else if selected.contains(room.id) { selected.remove(room.id) } else { selected.insert(room.id) }
                             } label: {
                                 HStack {
                                     Text(room.name.isEmpty ? "Unnamed room" : room.name).foregroundStyle(.primary)
@@ -106,6 +108,7 @@ struct FloorDetailView: View {
                     } footer: {
                         if !map.canClean(generation: store.robot?.type ?? "") { Text("Activate this map in the web app before cleaning its rooms.") }
                         else if store.state?.docked != true { Text("Place the robot on its base before starting room cleaning.") }
+                        else if store.robot?.type == "neato.gen3" { Text("This robot cleans one room at a time. Power and navigation come from the Robot tab.") }
                         else { Text("Uses the power and navigation options selected in Robot.") }
                     }
                 }

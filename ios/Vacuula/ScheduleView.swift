@@ -8,8 +8,10 @@ struct ScheduleView: View {
     @State private var deleting: CleaningSchedule?
     var body: some View {
         List {
-            if store.robot?.type != "neato.gen4" {
-                ContentUnavailableView("Scheduling unavailable", systemImage: "calendar", description: Text("Scheduling is currently available for Gen4 robots."))
+            if store.robot?.type == "neato.gen3" {
+                Gen3ScheduleContent()
+            } else if store.robot?.type != "neato.gen4" {
+                ContentUnavailableView("Scheduling unavailable", systemImage: "calendar", description: Text("Scheduling isn’t available for this robot."))
             } else {
                 if store.robot?.connected != true { Text("Connect the robot to view or change its schedule.").foregroundStyle(.secondary) }
                 if store.scheduleLoading {
@@ -94,6 +96,150 @@ struct ScheduleView: View {
                 deleting = nil
             }
         }
+    }
+}
+
+struct Gen3ScheduleContent: View {
+    @EnvironmentObject private var store: AppStore
+    @State private var adding = false
+    @State private var deleting: Int?
+    var body: some View {
+        Group {
+            if store.robot?.connected != true { Text("Connect the robot to view or change its schedule.").foregroundStyle(.secondary) }
+            if store.scheduleLoading {
+                Section {
+                    ProgressView("Loading schedule…")
+                    Text("Checking the robot’s saved times before changes are available.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+            } else if let error = store.scheduleError {
+                Section {
+                    Label("Schedule unavailable", systemImage: "exclamationmark.arrow.trianglehead.2.clockwise.rotate.90")
+                    Text(error).font(.subheadline).foregroundStyle(.secondary)
+                    Button("Try again") { store.loadSchedule() }.disabled(store.robot?.connected != true)
+                }
+            } else if !store.scheduleLoaded || store.scheduleNeedsRefresh {
+                Section {
+                    Label(store.scheduleLoaded ? "Schedule needs refreshing" : "Schedule not loaded", systemImage: "calendar.badge.clock")
+                    Text("Saved times will appear after the robot answers. Schedule changes are unavailable until then.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    Button("Load schedule") { store.loadSchedule() }.disabled(store.robot?.connected != true)
+                }
+            }
+            if store.scheduleLoaded {
+                Section {
+                    Toggle("Schedule enabled", isOn: Binding(get: { store.scheduleEnabled }, set: { enabled in
+                        Task { _ = await store.setGen3ScheduleEnabled(enabled) }
+                    }))
+                    .tint(store.canEditSchedule ? .teal : .gray)
+                    .disabled(!store.canEditSchedule)
+                } footer: { Text("One switch turns every saved time on or off. Each time repeats weekly.") }
+                if store.gen3Events.isEmpty {
+                    ContentUnavailableView("No scheduled cleans", systemImage: "calendar", description: Text("Add a day and time to clean automatically."))
+                } else {
+                    Section {
+                        ForEach(Array(store.gen3Events.enumerated()), id: \.offset) { index, event in
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(event.startTime).font(.title2.bold()).monospacedDigit()
+                                Text(event.summary).font(.subheadline).foregroundStyle(.secondary)
+                                Button(role: .destructive) { deleting = index } label: { Label("Delete", systemImage: "trash") }
+                                    .disabled(!store.canEditSchedule)
+                            }.padding(.vertical, 4)
+                        }
+                    }
+                }
+                Section {
+                    Button { adding = true } label: { Label("Add schedule", systemImage: "plus").foregroundStyle(store.canEditSchedule ? Color.teal : Color.secondary) }
+                        .disabled(!store.canEditSchedule)
+                } footer: { Text("Times use the robot’s time zone. Saving a schedule does not start cleaning immediately.") }
+            }
+            RecentRunsSection(scheduledOnly: true)
+            Section { LabeledContent("Time zone", value: store.serverInfo?.timezone ?? "Robot’s configured time zone") }
+        }
+        .sheet(isPresented: $adding) { NavigationStack { Gen3ScheduleEditor() } }
+        .confirmationDialog("Delete this scheduled clean?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) {
+            Button("Delete schedule", role: .destructive) {
+                if let index = deleting, store.gen3Events.indices.contains(index) {
+                    var events = store.gen3Events
+                    events.remove(at: index)
+                    Task { _ = await store.saveGen3Schedule(events) }
+                }
+                deleting = nil
+            }
+        }
+    }
+}
+
+struct Gen3ScheduleEditor: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var time = Calendar.current.date(from: DateComponents(year: 2001, month: 1, day: 1, hour: 9))!
+    @State private var day = 1
+    @State private var mode = 1
+    @State private var floors = [FloorMap]()
+    @State private var mapID = ""
+    @State private var rooms = [Boundary]()
+    @State private var roomID = ""
+    @State private var roomsLoading = false
+    @State private var error: String?
+    @State private var saving = false
+    private let days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    var body: some View {
+        Form {
+            Section {
+                DatePicker("Time", selection: $time, displayedComponents: .hourAndMinute)
+                Picker("Day", selection: $day) { ForEach(0..<7, id: \.self) { Text(days[$0]).tag($0) } }
+                Picker("Power", selection: $mode) { Text("Eco").tag(1); Text("Normal").tag(2) }
+            } footer: { Text("Time at the robot’s location: \(store.serverInfo?.timezone ?? "robot’s configured time zone").") }
+            Section {
+                if floors.isEmpty { Text("No enabled map. This clean covers the whole home.").foregroundStyle(.secondary) }
+                else {
+                    Picker("Map", selection: $mapID) {
+                        Text("Whole home").tag("")
+                        ForEach(floors) { floor in Text(floor.displayName).tag(floor.id) }
+                    }
+                    if roomsLoading { ProgressView("Loading rooms…") }
+                    else if !mapID.isEmpty {
+                        Picker("Room", selection: $roomID) {
+                            Text("Whole map").tag("")
+                            ForEach(rooms) { room in Text(room.name.isEmpty ? "Unnamed room" : room.name).tag(room.id) }
+                        }
+                    }
+                }
+            } footer: { Text("This robot cleans one room at a time. Leave the room empty to clean the whole home.") }
+            if let error { Section { Text(error).foregroundStyle(.red) } }
+        }
+        .navigationTitle("New schedule")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Save") { Task { await save() } }.disabled(saving || !store.canEditSchedule)
+            }
+        }
+        .task {
+            guard let api = store.api, let robot = store.robot else { return }
+            floors = (try? await api.maps(robot))?.filter { $0.canClean(generation: robot.type) } ?? []
+        }
+        .task(id: mapID) { await loadRooms() }
+    }
+    private func loadRooms() async {
+        rooms = []; roomID = ""; roomsLoading = false
+        guard let floor = floors.first(where: { $0.id == mapID }), let robot = store.robot, let api = store.api else { return }
+        roomsLoading = true
+        defer { if !Task.isCancelled { roomsLoading = false } }
+        rooms = (try? await api.boundaries(robot, map: floor).filter(\.isRoom)) ?? []
+    }
+    private func save() async {
+        saving = true; error = nil
+        defer { saving = false }
+        let components = Calendar.current.dateComponents([.hour, .minute], from: time)
+        let text = String(format: "%02d:%02d", components.hour ?? 0, components.minute ?? 0)
+        let event = Gen3ScheduleEvent(day: day, startTime: text, mode: mode, boundaryId: roomID.isEmpty ? nil : roomID)
+        do {
+            try event.validate()
+            if await store.saveGen3Schedule(store.gen3Events + [event]) { dismiss() }
+        } catch { self.error = error.localizedDescription }
     }
 }
 

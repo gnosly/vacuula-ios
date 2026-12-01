@@ -32,6 +32,7 @@ final class AppStore: ObservableObject {
     @Published var requestedAreas = [String: RequestedAreaEstimate]()
     @Published var areaEstimateError: String?
     @Published var schedules = [CleaningSchedule]()
+    @Published var gen3Events = [Gen3ScheduleEvent]()
     @Published var scheduleLoaded = false
     @Published var scheduleLoading = false
     @Published var scheduleError: String?
@@ -91,14 +92,15 @@ final class AppStore: ObservableObject {
         mode = value.mode; gentle = value.gentle
     }
     var canEditSchedule: Bool {
-        isActive && !readOnly && robot?.type == "neato.gen4" && robot?.connected == true && pending == nil && !scheduleLoading && scheduleLoaded && scheduleError == nil && !scheduleNeedsRefresh
+        let generation = robot?.type == "neato.gen4" || robot?.type == "neato.gen3"
+        return isActive && !readOnly && generation && robot?.connected == true && pending == nil && !scheduleLoading && scheduleLoaded && scheduleError == nil && !scheduleNeedsRefresh
     }
     private func resetSchedule() {
         scheduleReadTask?.cancel(); scheduleReadTask = nil
         restoreCleaningPreferences(); historyUpdatedAt = nil
         cleaningHistory = []; historyLoading = false; historyLoaded = false; historyError = nil
         requestedAreas = [:]; areaEstimateError = nil
-        schedules = []; scheduleLoaded = false; scheduleLoading = false; scheduleError = nil; scheduleNeedsRefresh = false; scheduleEnabled = true
+        schedules = []; gen3Events = []; scheduleLoaded = false; scheduleLoading = false; scheduleError = nil; scheduleNeedsRefresh = false; scheduleEnabled = true
     }
     func areaUnavailableReason(_ record: CleaningRecord) -> String {
         if historyLoading { return "Estimating requested area…" }
@@ -131,7 +133,7 @@ final class AppStore: ObservableObject {
             }
             return
         }
-        guard let api, let robot, robot.type == "neato.gen4" else { return }
+        guard let api, let robot, robot.type == "neato.gen4" || robot.type == "neato.gen3" else { return }
         let token = robotSession
         historyLoading = true; historyError = nil
         defer { if token == robotSession { historyLoading = false } }
@@ -140,6 +142,7 @@ final class AppStore: ObservableObject {
             try assertCurrent(token)
             cleaningHistory = value; historyLoaded = true; historyUpdatedAt = Date()
             requestedAreas = [:]; areaEstimateError = nil
+            guard robot.type == "neato.gen4" else { return }
             do {
                 let floors = try await api.maps(robot)
                 try assertCurrent(token)
@@ -177,14 +180,20 @@ final class AppStore: ObservableObject {
             if ProcessInfo.processInfo.arguments.contains("--demo-schedule-error") { scheduleError = "The robot couldn’t be reached. Try again when it reconnects."; scheduleNeedsRefresh = true; return }
             scheduleLoaded = true; return
         }
-        guard isActive, !scheduleLoading, pending == nil, let api, let robot, robot.connected, robot.type == "neato.gen4" else { return }
+        guard isActive, !scheduleLoading, pending == nil, let api, let robot, robot.connected, robot.type == "neato.gen4" || robot.type == "neato.gen3" else { return }
         let token = robotSession
         scheduleLoading = true; scheduleError = nil; scheduleNeedsRefresh = true
         defer { if token == robotSession { scheduleLoading = false } }
         do {
-            let result = try await api.schedule(robot)
-            try assertCurrent(token)
-            schedules = result.events; scheduleEnabled = result.enabled; scheduleLoaded = true; scheduleNeedsRefresh = false; scheduleError = nil
+            if robot.type == "neato.gen3" {
+                let result = try await api.gen3Schedule(robot)
+                try assertCurrent(token)
+                gen3Events = result.events; scheduleEnabled = result.enabled; scheduleLoaded = true; scheduleNeedsRefresh = false; scheduleError = nil
+            } else {
+                let result = try await api.schedule(robot)
+                try assertCurrent(token)
+                schedules = result.events; scheduleEnabled = result.enabled; scheduleLoaded = true; scheduleNeedsRefresh = false; scheduleError = nil
+            }
         } catch {
             if token == robotSession, !Task.isCancelled, !RequestFailure.isCancellation(error) {
                 scheduleError = "The schedule couldn’t be loaded. Check the robot connection and try again. " + error.localizedDescription
@@ -219,6 +228,53 @@ final class AppStore: ObservableObject {
             schedules = result.events; scheduleEnabled = result.enabled; scheduleLoaded = true
             let confirmed = id.map { deleted in !result.events.contains { $0.id == deleted } } ?? event.map { expected in result.events.contains { expected.matches($0) } } ?? false
             guard confirmed else { throw ClientError.message("The robot’s saved schedule didn’t match the change.") }
+            return true
+        } catch {
+            if token == robotSession {
+                scheduleNeedsRefresh = true
+                scheduleError = "Couldn’t confirm the saved schedule. Refresh and check the list before trying again. " + (RequestFailure.isCancellation(error) ? "The connection changed while saving." : error.localizedDescription)
+            }
+            return false
+        }
+    }
+    func saveGen3Schedule(_ events: [Gen3ScheduleEvent]) async -> Bool {
+        guard canEditSchedule, let robot, robot.type == "neato.gen3", !demo else { return false }
+        let token = robotSession
+        pending = "Saving schedule…"; scheduleError = nil
+        defer { if token == robotSession { pending = nil } }
+        do {
+            guard let api else { return false }
+            for event in events { try event.validate() }
+            try assertCurrent(token)
+            try await api.replaceGen3Schedule(robot, events: events)
+            try assertCurrent(token)
+            let result = try await api.gen3Schedule(robot)
+            try assertCurrent(token)
+            gen3Events = result.events; scheduleEnabled = result.enabled; scheduleLoaded = true
+            guard Gen3ScheduleEvent.sameList(result.events, events) else { throw ClientError.message("The robot’s saved schedule didn’t match the change.") }
+            return true
+        } catch {
+            if token == robotSession {
+                scheduleNeedsRefresh = true
+                scheduleError = "Couldn’t confirm the saved schedule. Refresh and check the list before trying again. " + (RequestFailure.isCancellation(error) ? "The connection changed while saving." : error.localizedDescription)
+            }
+            return false
+        }
+    }
+    func setGen3ScheduleEnabled(_ enabled: Bool) async -> Bool {
+        guard canEditSchedule, let robot, robot.type == "neato.gen3", !demo else { return false }
+        let token = robotSession
+        pending = enabled ? "Turning schedule on…" : "Turning schedule off…"; scheduleError = nil
+        defer { if token == robotSession { pending = nil } }
+        do {
+            guard let api else { return false }
+            try assertCurrent(token)
+            try await api.setGen3ScheduleEnabled(robot, enabled)
+            try assertCurrent(token)
+            let result = try await api.gen3Schedule(robot)
+            try assertCurrent(token)
+            gen3Events = result.events; scheduleEnabled = result.enabled; scheduleLoaded = true
+            guard result.enabled == enabled else { throw ClientError.message("The robot’s saved schedule didn’t match the change.") }
             return true
         } catch {
             if token == robotSession {
