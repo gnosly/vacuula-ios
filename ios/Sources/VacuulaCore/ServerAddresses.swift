@@ -52,4 +52,44 @@ public struct SavedServerAddresses: Codable, Equatable, Sendable {
             defaults.set(data, forKey: Self.storageKey)
         }
     }
+
+    public var hasEndpoint: Bool {
+        !home.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !vpn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+/// Home candidates first, then the VPN address. A blank field is skipped. An invalid field is reported and not contacted.
+public struct ConnectionPlan: Equatable, Sendable {
+    public var home: [URL]
+    public var vpn: URL?
+    public var homeError: String?
+    public var vpnError: String?
+
+    public init(home: [URL] = [], vpn: URL? = nil, homeError: String? = nil, vpnError: String? = nil) {
+        self.home = home
+        self.vpn = vpn
+        self.homeError = homeError
+        self.vpnError = vpnError
+    }
+
+    public static func make(addresses: SavedServerAddresses, rememberedHome: URL? = nil) -> ConnectionPlan {
+        let vpnResult = validated(.vpn, addresses: addresses)
+        var home: [URL] = []
+        if let rememberedHome, rememberedHome.absoluteString != vpnResult.url?.absoluteString {
+            home.append(rememberedHome)
+        }
+        let homeResult = validated(.home, addresses: addresses)
+        if let url = homeResult.url, !home.contains(where: { $0.absoluteString == url.absoluteString }) {
+            home.append(url)
+        }
+        let vpn = vpnResult.url.flatMap { url in home.contains(where: { $0.absoluteString == url.absoluteString }) ? nil : url }
+        return ConnectionPlan(home: home, vpn: vpn, homeError: homeResult.error, vpnError: vpnResult.error)
+    }
+
+    private static func validated(_ kind: SavedServerAddresses.Kind, addresses: SavedServerAddresses) -> (url: URL?, error: String?) {
+        let text = addresses.text(kind).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return (nil, nil) }
+        do { return (try addresses.origin(kind), nil) }
+        catch { return (nil, error.localizedDescription) }
+    }
 }

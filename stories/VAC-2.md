@@ -1,6 +1,6 @@
 # VAC-2 — L’app usa l’indirizzo che risponde
 
-Status: ready  
+Status: done  
 Branch: `story/VAC-2-connect-reachable-address`  
 Dipende da: VAC-1
 

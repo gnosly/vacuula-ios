@@ -90,7 +90,7 @@ struct ConnectionView: View {
                     VStack(spacing: 8) {
                         Text(store.connection == .searching ? "Finding your server" : "Connecting to Vacuula")
                             .font(.title2.bold())
-                        Text(store.connection == .searching ? "Keep iPhone on the same Wi-Fi network as the server." : "Checking the server and loading your robots.")
+                        Text(store.connectionDetail ?? (store.connection == .searching ? "Keep iPhone on the same Wi-Fi network as the server." : "Checking the server and loading your robots."))
                             .foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
                     ProgressView().accessibilityLabel("Connecting")
@@ -125,6 +125,31 @@ struct ConnectionView: View {
                         Button("Connect") { store.manual(address) }.disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                     if let error = store.connectionMessage { Section { Text(error).foregroundStyle(.secondary) } }
+                }
+            case .unreachable:
+                Form {
+                    Section {
+                        Text("The server didn’t answer.")
+                        ForEach(SavedServerAddresses.Kind.allCases, id: \.self) { kind in
+                            if let error = store.routeErrors[kind] {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(kind.title)
+                                    Text(error).font(.subheadline).foregroundStyle(.secondary)
+                                }
+                                .accessibilityIdentifier("route-error-\(kind.rawValue)")
+                            }
+                        }
+                    }
+                    Section {
+                        SavedAddressField(kind: .home)
+                        SavedAddressField(kind: .vpn)
+                    } footer: {
+                        Text("Correct either address, then try again. Changing the home address keeps the VPN address.")
+                    }
+                    Section {
+                        Button("Try again", systemImage: "arrow.clockwise") { store.retrySavedRoutes() }
+                        Button("Search this network", systemImage: "network") { store.findServers() }
+                    }
                 }
             case .failed:
                 ContentUnavailableView {
@@ -272,6 +297,15 @@ struct RobotView: View {
         .onChange(of: store.selectedID) { _, _ in Task { await store.refreshHistory() } }
         .refreshable { await store.refreshInventory(); await store.refresh(); await store.refreshHistory() }
         .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                if let route = store.activeRoute, !store.demo {
+                    Text(route == .home ? "Home" : "VPN")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel(route == .home ? "Connected at home" : "Connected over VPN")
+                        .accessibilityIdentifier("connection-route")
+                }
+            }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button { store.openActivity() } label: {
                     Image(systemName: store.activity.unreadCount > 0 ? "bell.badge" : "bell")
@@ -432,6 +466,10 @@ struct SettingsView: View {
                 LabeledContent("Name", value: store.server?.name ?? "Vacuula Server")
                     .accessibilityIdentifier("server-name")
                 LabeledContent("Address", value: store.server?.origin.host ?? "—")
+                if let route = store.activeRoute {
+                    LabeledContent("Route", value: route == .home ? "Home" : "VPN")
+                        .accessibilityLabel(route == .home ? "Connected at home" : "Connected over VPN")
+                }
                 if let version = store.serverInfo?.version { LabeledContent("Version", value: version) }
                 if let timezone = store.serverInfo?.timezone { LabeledContent("Time zone", value: timezone) }
                 Button("Find another server", systemImage: "network") { store.findServers() }.disabled(store.pending != nil || store.demo)
