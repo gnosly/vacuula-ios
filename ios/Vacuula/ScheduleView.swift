@@ -26,25 +26,35 @@ struct ScheduleView: View {
                         }
                     } else {
                         Section {
-                            ForEach(store.schedules, id: \.id) { event in
-                                VStack(alignment: .leading, spacing: 8) {
-                                    Toggle(isOn: Binding(get: { event.enabled }, set: { enabled in
-                                        var changed = event; changed.enabled = enabled
-                                        Task { _ = await store.saveSchedule(changed) }
-                                    })) {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(event.time).font(.title2.bold()).monospacedDigit()
+                            ForEach(orderedSchedules, id: \.id) { event in
+                                HStack(alignment: .center, spacing: 12) {
+                                    Button { editor = .edit(event) } label: {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(event.time).font(.title3.bold()).monospacedDigit().foregroundStyle(.primary)
                                             Text(event.repeatDescription).font(.subheadline).foregroundStyle(.secondary)
                                             Text(planDetail(event)).font(.subheadline).foregroundStyle(.secondary)
                                                 .accessibilityIdentifier("schedule-plan")
                                         }
-                                    }.tint(store.canEditSchedule ? .teal : .gray).disabled(!store.canEditSchedule || event.id == nil)
-                                    Button { editor = .edit(event) } label: { Label("Edit", systemImage: "pencil").foregroundStyle(store.canEditSchedule ? Color.teal : Color.secondary) }
-                                        .buttonStyle(.borderless)
-                                        .disabled(!store.canEditSchedule || event.id == nil)
-                                }.padding(.vertical, 4)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(!store.canEditSchedule || event.id == nil)
+                                    .accessibilityIdentifier("edit-schedule")
+                                    Toggle(isOn: Binding(get: { event.enabled || store.holidayHoldContains(event.id) }, set: { enabled in
+                                        var changed = event; changed.enabled = enabled
+                                        Task { _ = await store.saveSchedule(changed) }
+                                    })) { Text("Enabled") }
+                                    .labelsHidden()
+                                    .tint(store.canEditSchedule && !store.holidayHoldActive ? .teal : .gray)
+                                    .disabled(!store.canEditSchedule || event.id == nil || store.holidayHoldActive)
+                                }
+                                .padding(.vertical, 4)
                             }
-                        } footer: { if !store.scheduleEnabled { Text("The robot reports scheduling is disabled.") } }
+                        } footer: {
+                            if let note = store.holidayScheduleNote { Text(note) }
+                            else if !store.scheduleEnabled { Text("The robot reports scheduling is disabled.") }
+                        }
                         Section {
                             AddScheduleButton { editor = .add }
                         } footer: {
@@ -76,6 +86,9 @@ struct ScheduleView: View {
         let ready = store.roomsReady && store.activeMap?.id == event.cleaningPlan.mapID
         return event.cleaningPlan.listDetail(roomNames: roomNames, namesReady: ready)
     }
+    private var orderedSchedules: [CleaningSchedule] {
+        ScheduleListOrder.gen4Indexes(store.schedules).map { store.schedules[$0] }
+    }
 }
 
 private enum CleaningEditor: Identifiable {
@@ -97,12 +110,14 @@ struct Gen3ScheduleContent: View {
             ScheduleGate()
             if store.scheduleReady {
                 Section {
-                    Toggle("Schedule enabled", isOn: Binding(get: { store.scheduleEnabled }, set: { enabled in
+                    Toggle("Schedule enabled", isOn: Binding(get: { store.scheduleSwitchOn }, set: { enabled in
                         Task { _ = await store.setGen3ScheduleEnabled(enabled) }
                     }))
-                    .tint(store.canEditSchedule ? .teal : .gray)
-                    .disabled(!store.canEditSchedule)
-                } footer: { Text("This switch turns all saved times on or off together. Each time repeats weekly.") }
+                    .tint(store.canEditSchedule && !store.holidayHoldActive ? .teal : .gray)
+                    .disabled(!store.canEditSchedule || store.holidayHoldActive)
+                } footer: {
+                    Text(store.holidayScheduleNote ?? "This switch turns all saved times on or off together. Each time repeats weekly.")
+                }
                 if store.gen3Events.isEmpty {
                     Section {
                         Text("No scheduled cleans yet. Add a day and a time.")
@@ -110,28 +125,38 @@ struct Gen3ScheduleContent: View {
                         AddScheduleButton { editor = .add }
                     }
                 } else {
-                    Section {
-                        ForEach(Array(store.gen3Events.enumerated()), id: \.offset) { index, event in
-                            Button { editor = .edit(index: index, event: event) } label: {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    Text(event.startTime).font(.title2.bold()).monospacedDigit().foregroundStyle(.primary)
-                                    Text(event.planLine(rooms: store.cleanableRooms, roomsReady: store.roomsReady))
-                                        .font(.subheadline).foregroundStyle(.secondary)
-                                        .accessibilityIdentifier("schedule-plan")
-                                    Text("Edit").foregroundStyle(store.canEditSchedule ? Color.teal : Color.secondary)
+                    ForEach(groupedGen3Events, id: \.day) { group in
+                        Section {
+                            ForEach(group.items, id: \.index) { item in
+                                Button { editor = .edit(index: item.index, event: item.event) } label: {
+                                    HStack(alignment: .center, spacing: 12) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.event.clockTitle)
+                                                .font(.title3.bold()).monospacedDigit()
+                                                .foregroundStyle(store.scheduleEnabled ? .primary : .secondary)
+                                            Text("\(item.event.modeTitle) · \(item.event.areaTitle(rooms: store.cleanableRooms, roomsReady: store.roomsReady))")
+                                                .font(.subheadline).foregroundStyle(.secondary)
+                                                .accessibilityIdentifier("schedule-plan")
+                                        }
+                                        Spacer(minLength: 8)
+                                        Image(systemName: "chevron.right")
+                                            .font(.footnote.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .contentShape(Rectangle())
                                 }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
+                                .buttonStyle(.plain)
+                                .disabled(!store.canEditSchedule)
+                                .accessibilityIdentifier("edit-schedule-\(item.index)")
+                                .padding(.vertical, 4)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(!store.canEditSchedule)
-                            .accessibilityIdentifier("edit-schedule-\(index)")
-                            .padding(.vertical, 4)
+                        } header: {
+                            Text(group.items.first?.event.dayTitle ?? "Day")
                         }
                     }
                     Section {
                         AddScheduleButton { editor = .add }
-                    } footer: { Text("Times use the robot’s time zone. Saving a schedule does not start cleaning immediately.") }
+                    } footer: { Text(store.holidayScheduleNote ?? "Times use the robot’s time zone. Saving a schedule does not start cleaning immediately.") }
                 }
             } else {
                 AddScheduleButton { editor = .add }.disabled(true)
@@ -158,6 +183,25 @@ private enum Gen3Editor: Identifiable {
         case .add: return "add"
         case .edit(let index, let event): return "edit-\(index)-\(event.day)-\(event.startTime)-\(event.mode)-\(event.boundaryId ?? "")"
         }
+    }
+}
+
+private struct Gen3ScheduleGroup: Identifiable {
+    let day: Int
+    let items: [(index: Int, event: Gen3ScheduleEvent)]
+    var id: Int { day }
+}
+
+private extension Gen3ScheduleContent {
+    var groupedGen3Events: [Gen3ScheduleGroup] {
+        let ordered = ScheduleListOrder.gen3Indexes(store.gen3Events).map { (index: $0, event: store.gen3Events[$0]) }
+        var days: [Int] = []
+        var buckets: [Int: [(index: Int, event: Gen3ScheduleEvent)]] = [:]
+        for item in ordered {
+            if buckets[item.event.day] == nil { days.append(item.event.day) }
+            buckets[item.event.day, default: []].append(item)
+        }
+        return days.map { Gen3ScheduleGroup(day: $0, items: buckets[$0] ?? []) }
     }
 }
 

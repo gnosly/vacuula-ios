@@ -26,7 +26,19 @@ struct ProtocolTests {
         """
         let state = try RobotState.decode(Data(json.utf8), generation: "neato.gen3")
         #expect(state.title == "Cleaning paused")
+        #expect(state.cleaningTarget == .home)
         #expect(state.commands == [.resume, .stop])
+        let room = """
+        {"state":2,"action":11,"cleaning":{"category":4,"mode":1,"boundaryId":"kitchen","boundaryName":"Kitchen"},"details":{"charge":70,"isDocked":false,"isCharging":false},"availableCommands":{"pause":true}}
+        """
+        let cleaning = try RobotState.decode(Data(room.utf8), generation: "neato.gen3")
+        #expect(cleaning.title == "Cleaning")
+        #expect(cleaning.cleaningTarget == .room(id: "kitchen", name: "Kitchen"))
+        let idle = """
+        {"state":1,"action":0,"cleaning":{"category":4,"boundaryId":"kitchen"},"details":{"charge":80,"isDocked":true,"isCharging":true},"availableCommands":{"start":true}}
+        """
+        let parked = try RobotState.decode(Data(idle.utf8), generation: "neato.gen3")
+        #expect(parked.cleaningTarget == nil)
         let unknown = try RobotState.decode(Data("{\"body\":{\"state\":\"new_state\",\"action\":\"new_action\"}}".utf8), generation: "neato.gen4")
         #expect(unknown.state == "new_state")
         #expect(unknown.commands.isEmpty)

@@ -27,6 +27,8 @@ final class AppStore: ObservableObject {
     @Published var roomsReady = false
     @Published var roomsError: String?
     @Published var startingRoomName: String?
+    /// The room requested from this phone, kept until the robot leaves the clean.
+    private var startedCleanRoomName: String?
     private var roomStartSent = false
     @Published var notice: String?
     @Published var connectionMessage: String?
@@ -50,6 +52,10 @@ final class AppStore: ObservableObject {
     @Published var scheduleError: String?
     @Published var scheduleNeedsRefresh = false
     @Published var scheduleEnabled = true
+    /// The robot schedule was turned off for today because today is a public holiday.
+    @Published var holidayHoldActive = false
+    let holidayRegion: HolidayRegion = .italy
+    private var applyingHolidayHold = false
     @Published var activity = ActivityTimeline()
     @Published var activityLoading = false
     @Published var activityLoaded = false
@@ -84,6 +90,85 @@ final class AppStore: ObservableObject {
     }
     var robot: Robot? { robots.first { $0.id == selectedID } }
     var activeMap: FloorMap? { robot.flatMap { FloorMap.active(in: maps, generation: $0.type) } }
+    var cleaningPlace: String? {
+        guard let state, (state.state == "busy" || state.state == "paused"), state.action == "cleaning" else { return nil }
+        switch state.cleaningTarget {
+        case .home: return "Whole home"
+        case .spot: return "Spot"
+        case .room(let id, let name):
+            if let name, !name.isEmpty { return name }
+            if let id, let match = roomBoundaries.first(where: { $0.id == id }) {
+                let trimmed = match.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+            if let startedCleanRoomName, !startedCleanRoomName.isEmpty { return startedCleanRoomName }
+            return "One room"
+        case nil:
+            return startedCleanRoomName
+        }
+    }
+    func cleanedRoomTitle(_ record: CleaningRecord) -> String? {
+        let events = robot?.type == "neato.gen3" ? gen3Events : []
+        return record.cleanedRoomTitle(events: events, rooms: roomBoundaries, calendar: scheduleCalendar)
+    }
+    var nextCleanSummary: String {
+        if !scheduleLoaded { return scheduleError == nil || scheduleLoading ? "Loading schedule…" : "Schedule unavailable" }
+        guard scheduleEnabled || holidayHoldActive else { return "Schedule is off" }
+        guard let upcoming = nextUpcoming else { return "No saved cleans" }
+        return upcoming.line(now: Date(), calendar: scheduleCalendar)
+    }
+    /// Shown under Next clean when a saved clean falls on today's public holiday.
+    var holidaySkipNote: String? {
+        guard scheduleLoaded, scheduleEnabled || holidayHoldActive else { return nil }
+        let calendar = scheduleCalendar
+        let now = Date()
+        guard let name = HolidayCalendar(region: holidayRegion).holidayName(on: now, calendar: calendar) else { return nil }
+        let fallsToday = robot?.type == "neato.gen3"
+            ? UpcomingClean.cleans(gen3: gen3Events, on: now, calendar: calendar)
+            : UpcomingClean.cleans(gen4: schedulesForDisplay, on: now, calendar: calendar)
+        guard fallsToday else { return nil }
+        return "\(name) is skipped."
+    }
+    var holidayScheduleNote: String? {
+        guard scheduleLoaded else { return nil }
+        let calendar = scheduleCalendar
+        let holidays = HolidayCalendar(region: holidayRegion)
+        guard let name = holidays.holidayName(on: Date(), calendar: calendar) else {
+            return "Scheduled cleans skip Italian public holidays."
+        }
+        if holidayHoldActive { return "Today is \(name). Scheduled cleans are paused until tomorrow." }
+        if scheduleEnabled { return "Today is \(name). Scheduled cleans skip Italian public holidays." }
+        return "Scheduled cleans skip Italian public holidays."
+    }
+    var scheduleSwitchOn: Bool { scheduleEnabled || holidayHoldActive }
+    private var scheduleCalendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        if let name = serverInfo?.timezone, let zone = TimeZone(identifier: name) { calendar.timeZone = zone }
+        return calendar
+    }
+    private var nextUpcoming: UpcomingClean? {
+        let now = Date()
+        let calendar = scheduleCalendar
+        let holidays = HolidayCalendar(region: holidayRegion)
+        if robot?.type == "neato.gen3" {
+            return UpcomingClean.next(gen3: gen3Events, now: now, calendar: calendar, rooms: roomBoundaries, roomsReady: roomsReady, holidays: holidays)
+        }
+        let names = Dictionary(roomBoundaries.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        return UpcomingClean.next(gen4: schedulesForDisplay, now: now, calendar: calendar, roomNames: names, namesReady: roomsReady, holidays: holidays)
+    }
+    /// During a holiday pause the robot reports those Gen4 times as off. Show the times that will come back.
+    private var schedulesForDisplay: [CleaningSchedule] {
+        guard holidayHoldActive, let robotID = selectedID, let hold = loadHolidayHold(robotID: robotID) else { return schedules }
+        return schedules.map { event in
+            var copy = event
+            if let id = event.id, hold.gen4IDs.contains(id) { copy.enabled = true }
+            return copy
+        }
+    }
+    func holidayHoldContains(_ id: String?) -> Bool {
+        guard holidayHoldActive, let id, let robotID = selectedID, let hold = loadHolidayHold(robotID: robotID) else { return false }
+        return hold.gen4IDs.contains(id)
+    }
     var roomCleanActivity: RoomCleanActivity? {
         guard let state else { return nil }
         return RoomCleanReadiness.activity(state: state.state, action: state.action)
@@ -121,7 +206,7 @@ final class AppStore: ObservableObject {
         restoreCleaningPreferences(); historyUpdatedAt = nil
         cleaningHistory = []; historyLoading = false; historyLoaded = false; historyError = nil
         requestedAreas = [:]; areaEstimateError = nil
-        schedules = []; gen3Events = []; scheduleLoaded = false; scheduleLoading = false; scheduleError = nil; scheduleNeedsRefresh = false; scheduleEnabled = true
+        schedules = []; gen3Events = []; scheduleLoaded = false; scheduleLoading = false; scheduleError = nil; scheduleNeedsRefresh = false; scheduleEnabled = true; holidayHoldActive = false
     }
     func areaUnavailableReason(_ record: CleaningRecord) -> String {
         if historyLoading { return "Estimating requested area…" }
@@ -227,6 +312,7 @@ final class AppStore: ObservableObject {
                 scheduleError = "The schedule couldn’t be loaded. Check the robot connection and try again. " + error.localizedDescription
             }
         }
+        if token == robotSession { await applyHolidayHold() }
     }
     /// Writes once, then reads back. An ambiguous result requires an explicit refresh before another write.
     func saveSchedule(_ event: CleaningSchedule?, deleting id: String? = nil) async -> Bool {
@@ -290,6 +376,8 @@ final class AppStore: ObservableObject {
         }
     }
     func setGen3ScheduleEnabled(_ enabled: Bool) async -> Bool {
+        if enabled, holidayHoldActive { return false }
+        if !enabled { clearHolidayHold() }
         guard canEditSchedule, let robot, robot.type == "neato.gen3", !demo else { return false }
         let token = robotSession
         pending = enabled ? "Turning schedule on…" : "Turning schedule off…"; scheduleError = nil
@@ -310,6 +398,93 @@ final class AppStore: ObservableObject {
                 scheduleError = "Couldn’t confirm the saved schedule. Refresh and check the list before trying again. " + (RequestFailure.isCancellation(error) ? "The connection changed while saving." : error.localizedDescription)
             }
             return false
+        }
+    }
+
+    private struct HolidayHold: Codable {
+        var day: String
+        var gen4IDs: [String]
+    }
+    private func holidayHoldKey(_ robotID: String) -> String { "holiday-hold:" + robotID }
+    private func dayKey(_ date: Date, calendar: Calendar) -> String {
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+    }
+    private func loadHolidayHold(robotID: String) -> HolidayHold? {
+        guard let data = defaults.data(forKey: holidayHoldKey(robotID)) else { return nil }
+        return try? JSONDecoder().decode(HolidayHold.self, from: data)
+    }
+    private func saveHolidayHold(_ hold: HolidayHold, robotID: String) {
+        if let data = try? JSONEncoder().encode(hold) { defaults.set(data, forKey: holidayHoldKey(robotID)) }
+        holidayHoldActive = true
+    }
+    private func clearHolidayHold() {
+        if let robotID = selectedID { defaults.removeObject(forKey: holidayHoldKey(robotID)) }
+        holidayHoldActive = false
+    }
+    /// The robot starts weekly cleans itself. On a public holiday, pause that schedule while this phone can reach it, then turn it back on.
+    private func applyHolidayHold() async {
+        guard !demo, !readOnly, !applyingHolidayHold, scheduleLoaded, scheduleError == nil, pending == nil,
+              let api, let robot, robot.connected, robot.type == "neato.gen3" || robot.type == "neato.gen4" else { return }
+        let token = robotSession
+        let calendar = scheduleCalendar
+        let today = dayKey(Date(), calendar: calendar)
+        let holiday = HolidayCalendar(region: holidayRegion).isHoliday(Date(), calendar: calendar)
+        let hold = loadHolidayHold(robotID: robot.id)
+        applyingHolidayHold = true
+        defer { applyingHolidayHold = false }
+        do {
+            if let hold, hold.day != today {
+                if robot.type == "neato.gen3" {
+                    try await api.setGen3ScheduleEnabled(robot, true)
+                    try assertCurrent(token)
+                    let result = try await api.gen3Schedule(robot)
+                    try assertCurrent(token)
+                    gen3Events = result.events; scheduleEnabled = result.enabled; scheduleLoaded = true
+                    guard result.enabled else { return }
+                } else {
+                    for id in hold.gen4IDs {
+                        guard var event = schedules.first(where: { $0.id == id }), !event.enabled else { continue }
+                        event.enabled = true
+                        try assertCurrent(token)
+                        try await api.command(robot, payload: try event.updatePayload())
+                    }
+                    try assertCurrent(token)
+                    let result = try await api.schedule(robot)
+                    try assertCurrent(token)
+                    schedules = result.events; scheduleEnabled = result.enabled; scheduleLoaded = true
+                }
+                clearHolidayHold()
+                return
+            }
+            guard holiday, hold == nil, scheduleEnabled else {
+                holidayHoldActive = hold?.day == today
+                return
+            }
+            var pausedIDs: [String] = []
+            if robot.type == "neato.gen3" {
+                try await api.setGen3ScheduleEnabled(robot, false)
+                try assertCurrent(token)
+                let result = try await api.gen3Schedule(robot)
+                try assertCurrent(token)
+                gen3Events = result.events; scheduleEnabled = result.enabled; scheduleLoaded = true
+                guard !result.enabled else { return }
+            } else {
+                pausedIDs = schedules.filter(\.enabled).compactMap(\.id)
+                for id in pausedIDs {
+                    guard var event = schedules.first(where: { $0.id == id }) else { continue }
+                    event.enabled = false
+                    try assertCurrent(token)
+                    try await api.command(robot, payload: try event.updatePayload())
+                }
+                try assertCurrent(token)
+                let result = try await api.schedule(robot)
+                try assertCurrent(token)
+                schedules = result.events; scheduleEnabled = result.enabled; scheduleLoaded = true
+            }
+            saveHolidayHold(HolidayHold(day: today, gen4IDs: pausedIDs), robotID: robot.id)
+        } catch {
+            if token == robotSession { holidayHoldActive = loadHolidayHold(robotID: robot.id)?.day == today }
         }
     }
 
@@ -650,6 +825,7 @@ final class AppStore: ObservableObject {
         guard !demo, pending == nil else { return }
         robotTask?.cancel(); commandTask?.cancel(); refreshTask?.cancel()
         selectedID = id; robotSession = UUID(); state = nil; observedAt = nil; stateConfirmed = true; maps = []; notice = nil; requiresReconciliation = false
+        startedCleanRoomName = nil
         roomBoundaries = []; roomsReady = false; roomsError = nil
         resetActivity(); resetSchedule()
         restoreStatus(robotID: id)
@@ -766,6 +942,7 @@ final class AppStore: ObservableObject {
                     pending = "Sending request…"
                     try await api.command(robot, payload: RobotCommand.build(action, generation: robot.type, mode: mode, gentle: gentle, mapID: cleaningMapID, zoneIDs: zones.sorted()))
                     try assertCurrent(token)
+                    if action == .start { startedCleanRoomName = nil }
                     pending = "Waiting for robot…"
                     try await waitFor(robot, api: api, token: token, seconds: 15) { reported in
                         switch action {
@@ -824,6 +1001,7 @@ final class AppStore: ObservableObject {
         roomStartSent = true
         try await api.command(robot, payload: RobotCommand.build(.start, generation: robot.type, mode: mode, gentle: gentle, mapID: map.id, zoneIDs: zones.sorted()))
         try assertCurrent(token)
+        startedCleanRoomName = name
         do {
             try await waitFor(robot, api: api, token: token, seconds: 15) { $0.state == "busy" }
         } catch is CancellationError {
@@ -949,6 +1127,7 @@ final class AppStore: ObservableObject {
             receiveNotification(RobotNotification(id: localActivityID, robot: robot, messageCode: code, receivedAt: formatter.string(from: Date())), token: token)
         }
         activityBaseline = value
+        if value.action != "cleaning" || (value.state != "busy" && value.state != "paused") { startedCleanRoomName = nil }
         state = value; observedAt = Date(); stateConfirmed = true
         if let robot = selectedID { rememberStatus(value, robotID: robot) }
     }
@@ -958,6 +1137,7 @@ final class AppStore: ObservableObject {
         if observedAt.map({ Date().timeIntervalSince($0) > 40 }) ?? true { await refresh() }
         await refreshActivity()
         if historyUpdatedAt.map({ Date().timeIntervalSince($0) > 60 }) ?? true { await refreshHistory() }
+        await applyHolidayHold()
     }
     private func stopStreams() { inventoryTask?.cancel(); inventoryTask = nil; robotTask?.cancel(); robotTask = nil; refreshTask?.cancel(); refreshTask = nil }
     private var backgroundHold: UIBackgroundTaskIdentifier = .invalid

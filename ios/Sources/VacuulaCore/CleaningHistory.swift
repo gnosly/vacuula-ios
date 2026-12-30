@@ -23,6 +23,7 @@ public struct CleaningRecord: Decodable, Identifiable, Sendable {
         public let stats: Stats?
         public let settings: Settings?
         public let autonomous_dock: Bool?
+        public let roomName: String?
     }
     public let id: String
     public let robot: String
@@ -53,6 +54,46 @@ public struct CleaningRecord: Decodable, Identifiable, Sendable {
         if states.contains("paused") { return "Paused snapshot" }
         if states.contains("in_progress") { return "In-progress snapshot" }
         return "Incomplete"
+    }
+    /// The cleaned room when the run names it or its zone id matches a saved room. Whole-home cleans return nil.
+    public func roomTitle(in rooms: [Boundary]) -> String? {
+        var titles: [String] = []
+        var seen = Set<String>()
+        for pass in runs ?? [] {
+            if let name = pass.roomName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty, seen.insert("name:" + name).inserted {
+                titles.append(name)
+                continue
+            }
+            let id = pass.track_uuid?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !id.isEmpty, seen.insert("id:" + id).inserted else { continue }
+            guard let match = rooms.first(where: { $0.id == id }) else { continue }
+            let name = match.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            titles.append(name.isEmpty ? "Unnamed room" : name)
+        }
+        return titles.isEmpty ? nil : titles.joined(separator: ", ")
+    }
+    /// A scheduled D7 run often omits the room. Use the one saved time that day within 20 minutes.
+    public func scheduledRoomTitle(events: [Gen3ScheduleEvent], rooms: [Boundary], calendar: Calendar) -> String? {
+        guard isScheduled, let start = startDate else { return nil }
+        let day = calendar.component(.weekday, from: start) - 1
+        let startMinutes = calendar.component(.hour, from: start) * 60 + calendar.component(.minute, from: start)
+        let close = events.filter { event in
+            guard event.day == day, let clock = Self.clockMinutes(event.startTime) else { return false }
+            return abs(clock - startMinutes) <= 20
+        }
+        guard close.count == 1, let event = close.first else { return nil }
+        if let name = event.boundaryName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty { return name }
+        guard let id = event.boundaryId, !id.isEmpty, let match = rooms.first(where: { $0.id == id }) else { return nil }
+        let name = match.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : name
+    }
+    public func cleanedRoomTitle(events: [Gen3ScheduleEvent] = [], rooms: [Boundary] = [], calendar: Calendar = .current) -> String? {
+        roomTitle(in: rooms) ?? scheduledRoomTitle(events: events, rooms: rooms, calendar: calendar)
+    }
+    private static func clockMinutes(_ time: String) -> Int? {
+        let parts = time.split(separator: ":")
+        guard parts.count >= 2, let hour = Int(parts[0]), let minute = Int(parts[1]), (0...23).contains(hour), (0...59).contains(minute) else { return nil }
+        return hour * 60 + minute
     }
     public var isScheduled: Bool { started_by == "schedule" }
     public var sourceSymbol: String {
@@ -99,6 +140,41 @@ public struct CleaningRecord: Decodable, Identifiable, Sendable {
     }
 }
 
+public struct HistoryDayGroup: Identifiable, Sendable {
+    public let id: String
+    public let start: Date?
+    public let records: [CleaningRecord]
+    public init(start: Date?, records: [CleaningRecord]) {
+        self.start = start
+        self.records = records
+        self.id = start.map { String($0.timeIntervalSince1970) } ?? "undated"
+    }
+    public static func grouping(_ records: [CleaningRecord], calendar: Calendar = .current) -> [HistoryDayGroup] {
+        var groups: [(Date?, [CleaningRecord])] = []
+        for record in records {
+            let day = record.startDate.map { calendar.startOfDay(for: $0) }
+            if let index = groups.indices.last, groups[index].0 == day {
+                var dayRecords = groups[index].1
+                dayRecords.append(record)
+                groups[index].1 = dayRecords
+            } else {
+                groups.append((day, [record]))
+            }
+        }
+        return groups.map { HistoryDayGroup(start: $0.0, records: $0.1) }
+    }
+    public func title(relativeTo now: Date, calendar: Calendar = .current) -> String {
+        guard let start else { return "Date unavailable" }
+        if calendar.isDate(start, inSameDayAs: now) { return "Today" }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(start, inSameDayAs: yesterday) {
+            return "Yesterday"
+        }
+        var style = Date.FormatStyle(calendar: calendar, timeZone: calendar.timeZone).weekday(.wide).month(.abbreviated).day()
+        if calendar.component(.year, from: start) != calendar.component(.year, from: now) { style = style.year() }
+        return start.formatted(style)
+    }
+}
+
 private struct Gen3RunEnvelope: Decodable {
     struct Run: Decodable {
         let status: String?
@@ -115,6 +191,13 @@ private struct Gen3RunEnvelope: Decodable {
         let cleaned_area: Double?
         let is_docked: Bool?
         let picked_up_count: Int?
+        let category: Int?
+        let boundaryId: String?
+        let boundary_id: String?
+        let boundaryName: String?
+        let boundary_name: String?
+        let boundary: BoundaryRef?
+        struct BoundaryRef: Decodable { let id: String?; let name: String? }
     }
     let id: String
     let robot: String
@@ -134,11 +217,15 @@ extension CleaningRecord {
         let modeName: String? = run.mode == 1 ? "eco" : run.mode == 2 ? "normal" : nil
         let navigationName: String? = run.navigation_mode == 1 ? "normal" : run.navigation_mode == 2 ? "extra care" : run.navigation_mode == 3 ? "deep" : nil
         let timing = Timing(start: run.start_at, end: run.end_at, charging: run.time_in_suspended_cleaning, error: run.time_in_error, pause: run.time_in_pause)
+        let boundaryID = [run.boundaryId, run.boundary_id, run.boundary?.id].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
+        let boundaryName = [run.boundaryName, run.boundary_name, run.boundary?.name].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
+        let roomID = run.category == 2 || run.category == 3 ? nil : boundaryID
         self.init(id: envelope.id, robot: envelope.robot, floorplan: envelope.persistent_map, persistent_rank_uuid: nil,
                   started_by: run.launched_from, battery_consumed: used, cleaning_complete: status == "done", timing: timing,
-                  runs: [Pass(timing: timing, track_uuid: nil, state: status.isEmpty ? nil : status,
+                  runs: [Pass(timing: timing, track_uuid: roomID, state: status.isEmpty ? nil : status,
                               stats: Pass.Stats(area: run.cleaned_area, pickup_count: run.picked_up_count),
-                              settings: Pass.Settings(mode: modeName, navigation_mode: navigationName), autonomous_dock: run.is_docked)])
+                              settings: Pass.Settings(mode: modeName, navigation_mode: navigationName), autonomous_dock: run.is_docked,
+                              roomName: roomID == nil ? nil : boundaryName)])
     }
 }
 

@@ -162,6 +162,11 @@ public struct Gen3ScheduleEvent: Codable, Equatable, Sendable {
         return name.isEmpty ? "One room" : name
     }
     public var summary: String { planLine() }
+    public var clockTitle: String {
+        let parts = startTime.split(separator: ":")
+        guard parts.count >= 2, let hour = Int(parts[0]), let minute = Int(parts[1]) else { return startTime }
+        return String(format: "%02d:%02d", hour, minute)
+    }
     /// Uses the current map when its rooms have loaded, so a saved id without a name can be shown as gone.
     public func planLine(rooms: [Boundary] = [], roomsReady: Bool = false) -> String {
         "\(dayTitle) · \(modeTitle) · \(areaTitle(rooms: rooms, roomsReady: roomsReady))"
@@ -262,6 +267,145 @@ public struct Gen3Schedule: Equatable, Sendable {
             return Gen3ScheduleEvent(day: event.day, startTime: event.startTime, mode: event.mode, boundaryId: boundary?.isEmpty == false ? boundary : nil, boundaryName: name?.isEmpty == false ? name : nil)
         }
         return Gen3Schedule(enabled: body.enabled, events: events)
+    }
+}
+
+/// The soonest enabled clean after `now`, using the server calendar.
+public struct UpcomingClean: Equatable, Sendable {
+    public let date: Date
+    public let time: String
+    public let area: String
+
+    public func line(now: Date, calendar: Calendar) -> String {
+        let when: String
+        if calendar.isDate(date, inSameDayAs: now) {
+            when = "Today"
+        } else if let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)),
+                  calendar.isDate(date, inSameDayAs: tomorrow) {
+            when = "Tomorrow"
+        } else {
+            when = Self.dayTitle(calendar.component(.weekday, from: date))
+        }
+        return "\(when) \(time) · \(area)"
+    }
+
+    public static func next(gen3 events: [Gen3ScheduleEvent], now: Date, calendar: Calendar, rooms: [Boundary], roomsReady: Bool, holidays: HolidayCalendar? = nil) -> UpcomingClean? {
+        events.compactMap { event in
+            guard let weekday = calendarWeekday(gen3Day: event.day),
+                  let clock = clock(event.startTime),
+                  let date = nextOpenDate(weekday: weekday, hour: clock.hour, minute: clock.minute, now: now, calendar: calendar, holidays: holidays) else { return nil }
+            return UpcomingClean(date: date, time: String(format: "%02d:%02d", clock.hour, clock.minute), area: event.areaTitle(rooms: rooms, roomsReady: roomsReady))
+        }.min { $0.date < $1.date }
+    }
+
+    public static func next(gen4 events: [CleaningSchedule], now: Date, calendar: Calendar, roomNames: [String: String], namesReady: Bool, holidays: HolidayCalendar? = nil) -> UpcomingClean? {
+        events.filter(\.enabled).flatMap { event in
+            event.days.compactMap { day -> UpcomingClean? in
+                guard let clock = clock(event.time),
+                      let date = nextOpenDate(weekday: day.calendarWeekday, hour: clock.hour, minute: clock.minute, now: now, calendar: calendar, holidays: holidays) else { return nil }
+                return UpcomingClean(date: date, time: String(format: "%02d:%02d", clock.hour, clock.minute), area: event.cleaningPlan.areaTitle(roomNames: roomNames, namesReady: namesReady))
+            }
+        }.min { $0.date < $1.date }
+    }
+
+    /// True when an enabled clean is saved for this calendar day, before holiday skipping.
+    public static func cleans(gen3 events: [Gen3ScheduleEvent], on date: Date, calendar: Calendar) -> Bool {
+        let weekday = calendar.component(.weekday, from: date)
+        return events.contains { calendarWeekday(gen3Day: $0.day) == weekday }
+    }
+
+    public static func cleans(gen4 events: [CleaningSchedule], on date: Date, calendar: Calendar) -> Bool {
+        let weekday = calendar.component(.weekday, from: date)
+        return events.contains { $0.enabled && $0.days.contains { $0.calendarWeekday == weekday } }
+    }
+
+    private static func calendarWeekday(gen3Day: Int) -> Int? {
+        guard (0...6).contains(gen3Day) else { return nil }
+        return gen3Day + 1
+    }
+
+    private static func clock(_ time: String) -> (hour: Int, minute: Int)? {
+        let parts = time.split(separator: ":")
+        guard parts.count >= 2, let hour = Int(parts[0]), let minute = Int(parts[1]), (0...23).contains(hour), (0...59).contains(minute) else { return nil }
+        return (hour, minute)
+    }
+
+    private static func nextOpenDate(weekday: Int, hour: Int, minute: Int, now: Date, calendar: Calendar, holidays: HolidayCalendar?) -> Date? {
+        guard var date = nextDate(weekday: weekday, hour: hour, minute: minute, now: now, calendar: calendar) else { return nil }
+        guard let holidays else { return date }
+        for _ in 0..<8 {
+            if !holidays.isHoliday(date, calendar: calendar) { return date }
+            guard let later = calendar.date(byAdding: .day, value: 7, to: date) else { return nil }
+            date = later
+        }
+        return nil
+    }
+
+    private static func nextDate(weekday: Int, hour: Int, minute: Int, now: Date, calendar: Calendar) -> Date? {
+        var parts = calendar.dateComponents([.year, .month, .day], from: now)
+        parts.hour = hour
+        parts.minute = minute
+        parts.second = 0
+        guard let todayAt = calendar.date(from: parts) else { return nil }
+        var delta = weekday - calendar.component(.weekday, from: now)
+        if delta < 0 || (delta == 0 && todayAt <= now) { delta += 7 }
+        return calendar.date(byAdding: .day, value: delta, to: todayAt)
+    }
+
+    private static func dayTitle(_ weekday: Int) -> String {
+        switch weekday {
+        case 1: return "Sunday"
+        case 2: return "Monday"
+        case 3: return "Tuesday"
+        case 4: return "Wednesday"
+        case 5: return "Thursday"
+        case 6: return "Friday"
+        case 7: return "Saturday"
+        default: return "Day"
+        }
+    }
+}
+
+/// Monday first, then the clock time. Indexes point at the original arrays so edits still find the saved event.
+public enum ScheduleListOrder {
+    public static func gen3Indexes(_ events: [Gen3ScheduleEvent]) -> [Int] {
+        events.indices.sorted { left, right in
+            rank(gen3Day: events[left].day, time: events[left].startTime, index: left)
+                < rank(gen3Day: events[right].day, time: events[right].startTime, index: right)
+        }
+    }
+    public static func gen4Indexes(_ events: [CleaningSchedule]) -> [Int] {
+        events.indices.sorted { left, right in
+            rank(days: events[left].days, time: events[left].time, index: left)
+                < rank(days: events[right].days, time: events[right].time, index: right)
+        }
+    }
+    private static func rank(gen3Day: Int, time: String, index: Int) -> (Int, Int, Int) {
+        let week = (0...6).contains(gen3Day) ? (gen3Day == 0 ? 6 : gen3Day - 1) : 7
+        return (week, minutes(time), index)
+    }
+    private static func rank(days: [ScheduleDay], time: String, index: Int) -> (Int, Int, Int) {
+        let week = days.map(\.calendarWeekday).map { $0 == 1 ? 6 : $0 - 2 }.min() ?? 7
+        return (week, minutes(time), index)
+    }
+    private static func minutes(_ time: String) -> Int {
+        let parts = time.split(separator: ":")
+        guard parts.count >= 2, let hour = Int(parts[0]), let minute = Int(parts[1]) else { return 24 * 60 }
+        return hour * 60 + minute
+    }
+}
+
+extension ScheduleDay {
+    var calendarWeekday: Int {
+        switch self {
+        case .sun: return 1
+        case .mon: return 2
+        case .tue: return 3
+        case .wed: return 4
+        case .thu: return 5
+        case .fri: return 6
+        case .sat: return 7
+        }
     }
 }
 

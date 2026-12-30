@@ -24,22 +24,21 @@ struct CleaningHistoryView: View {
                     if records.isEmpty {
                         ContentUnavailableView("No previous cleans", systemImage: "clock", description: Text("Run statistics appear after the robot uploads them to the server."))
                     } else {
-                        Section {
-                            LabeledContent("Cleans recorded", value: records.count.formatted())
-                            if let last = records.first {
-                                LabeledContent("Latest cleaned area", value: areaText(last.squareFeet))
-                                if let percent = store.requestedAreas[last.id]?.percentage(cleanedSquareMetres: last.squareMetres) {
-                                    LabeledContent("Latest estimated coverage", value: percentText(percent))
+                        ForEach(HistoryDayGroup.grouping(records)) { group in
+                            Section {
+                                ForEach(group.records) { record in
+                                    NavigationLink {
+                                        CleaningRecordView(record: record)
+                                    } label: {
+                                        CleaningRecordRow(record: record, room: store.cleanedRoomTitle(record))
+                                    }.accessibilityIdentifier("cleaning-record-" + record.id)
                                 }
-                            }
-                        } footer: { Text(scheduledOnly ? "Runs started by any schedule. The robot’s records do not identify the individual schedule." : "Intermediate snapshots of the same clean are combined. Statistics reflect the latest uploaded record, not live progress.") }
-                        Section("Previous cleans") {
-                            ForEach(records) { record in
-                                NavigationLink {
-                                    CleaningRecordView(record: record)
-                                } label: {
-                                    CleaningRecordRow(record: record, estimate: store.requestedAreas[record.id], unavailableReason: store.areaUnavailableReason(record), showsCoverage: store.robot?.type != "neato.gen3")
-                                }.accessibilityIdentifier("cleaning-record-" + record.id)
+                            } header: {
+                                Text(group.title(relativeTo: Date()))
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .center)
+                                    .textCase(nil)
                             }
                         }
                     }
@@ -60,25 +59,40 @@ struct CleaningHistoryView: View {
 
 struct CleaningRecordRow: View {
     let record: CleaningRecord
-    let estimate: RequestedAreaEstimate?
-    let unavailableReason: String
-    var showsCoverage = true
+    var showsDay = false
+    var room: String? = nil
+    private var notableOutcome: String? {
+        switch record.outcome {
+        case "Completed", "Ended": return nil
+        default: return record.outcome
+        }
+    }
+    private var when: String {
+        guard let date = record.startDate else { return showsDay ? "Date unavailable" : "Time unavailable" }
+        return showsDay ? date.formatted(date: .abbreviated, time: .shortened) : date.formatted(date: .omitted, time: .shortened)
+    }
+    private var accessibilityText: String {
+        [when, room, notableOutcome, record.source].compactMap { value in
+            let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }.joined(separator: ", ")
+    }
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if let date = record.startDate { Text(date.formatted(date: .abbreviated, time: .shortened)).font(.headline) }
-            else { Text("Date unavailable").font(.headline) }
-            Label(record.outcome + " · " + record.source, systemImage: record.sourceSymbol)
-                .font(.subheadline).foregroundStyle(.secondary)
-            Text(areaText(record.squareFeet) + " · " + durationText(record.timing?.duration)).font(.subheadline)
-            if showsCoverage {
-                if let percent = estimate?.percentage(cleanedSquareMetres: record.squareMetres) {
-                    Text(percentText(percent) + " estimated coverage").font(.footnote).foregroundStyle(.secondary)
-                } else {
-                    Text(unavailableReason)
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(when).font(.body)
+                if let room, !room.isEmpty { Text(room).font(.subheadline).foregroundStyle(.secondary) }
+                if let notableOutcome { Text(notableOutcome).font(.subheadline).foregroundStyle(.secondary) }
             }
-        }.padding(.vertical, 4)
+            Spacer(minLength: 8)
+            Image(systemName: record.sourceSymbol)
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityText)
     }
 }
 
@@ -94,18 +108,13 @@ struct RecentRunsSection: View {
                     Text(error).font(.subheadline).foregroundStyle(.secondary)
                     Button("Try again") { Task { await store.refreshHistory() } }
                 } else if !store.historyLoaded { Text("Previous cleans haven’t loaded yet.").foregroundStyle(.secondary) }
-                else if records.isEmpty { Text(scheduledOnly ? "No scheduled runs recorded yet." : "No previous cleans recorded yet.").foregroundStyle(.secondary) }
-                ForEach(Array(records.prefix(3))) { record in
+                else if records.isEmpty { Text("No previous cleans recorded yet.").foregroundStyle(.secondary) }
+                else if let record = records.first {
                     NavigationLink { CleaningRecordView(record: record) } label: {
-                        CleaningRecordRow(record: record, estimate: store.requestedAreas[record.id], unavailableReason: store.areaUnavailableReason(record), showsCoverage: store.robot?.type != "neato.gen3")
-                    }.accessibilityIdentifier((scheduledOnly ? "scheduled-recent-" : "home-recent-") + record.id)
+                        CleaningRecordRow(record: record, showsDay: true, room: store.cleanedRoomTitle(record))
+                    }.accessibilityIdentifier("home-recent-" + record.id)
                 }
-                NavigationLink { CleaningHistoryView(scheduledOnly: scheduledOnly) } label: {
-                    Text(scheduledOnly ? "All scheduled cleans" : "All cleans")
-                }
-            } header: { Text(scheduledOnly ? "Scheduled runs" : "Recent cleans") } footer: {
-                Text(scheduledOnly ? "Includes runs started by any schedule; records do not identify which one. Percentages estimate cleaned area against the current saved floor or requested rooms." : "Start source, elapsed time and reported area. Coverage is estimated from reported cleaned area and the current saved floor or requested rooms.")
-            }
+            } header: { Text("Last clean") }
         }
     }
 }
@@ -120,6 +129,7 @@ struct CleaningRecordView: View {
                 if let date = record.startDate { LabeledContent("Started", value: date.formatted(date: .abbreviated, time: .shortened)) }
                 if let date = record.timing?.endDate { LabeledContent("Last recorded", value: date.formatted(date: .abbreviated, time: .shortened)) }
                 LabeledContent("Started by", value: record.source)
+                if let room = store.cleanedRoomTitle(record) { LabeledContent("Room", value: room) }
                 LabeledContent("Elapsed time", value: durationText(record.timing?.duration))
                 LabeledContent("Cleaned area", value: areaText(record.squareFeet))
                     .accessibilityIdentifier("run-cleaned-area")

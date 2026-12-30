@@ -220,6 +220,11 @@ struct RobotView: View {
                                 Text(!robot.connected ? "Robot offline" : store.state?.title ?? "Checking status")
                                     .font(compact ? .title2.bold() : .title.bold())
                                     .multilineTextAlignment(compact ? .leading : .center)
+                                if robot.connected, let place = store.cleaningPlace {
+                                    Text(place)
+                                        .font(.headline)
+                                        .accessibilityIdentifier("cleaning-place")
+                                }
                                 if robot.connected, let issue = store.state?.primaryIssue {
                                     if store.state?.state != "error" { Text(issue.title).font(.headline) }
                                     Text(issue.detail).font(.subheadline)
@@ -294,6 +299,16 @@ struct RobotView: View {
                     } else {
                         Section { Text("Controls for this robot model aren’t available in this version.") }
                     }
+                    if robot.supported {
+                        Section {
+                            Text(store.nextCleanSummary)
+                                .accessibilityIdentifier("next-clean")
+                            if let note = store.holidaySkipNote {
+                                Text(note).font(.footnote).foregroundStyle(.secondary)
+                                    .accessibilityIdentifier("holiday-skip")
+                            }
+                        } header: { Text("Next clean") }
+                    }
                     RecentRunsSection()
                     if robot.connected, let issues = store.state?.issues, issues.count > 1 {
                         Section("Also needs attention") {
@@ -314,6 +329,8 @@ struct RobotView: View {
         }
         .navigationTitle(store.robot?.name.hasPrefix("gen4-") == true ? "Vacuula" : store.robot?.name ?? "Robot")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { store.loadSchedule() }
+        .onChange(of: store.selectedID) { _, _ in store.loadSchedule() }
         .refreshable { await store.refreshInventory(); await store.refresh(); await store.refreshHistory() }
         .sheet(isPresented: $choosingClean) { StartCleaningSheet() }
         .toolbar {

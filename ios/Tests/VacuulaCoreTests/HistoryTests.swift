@@ -49,6 +49,51 @@ struct HistoryTests {
         #expect(record.squareMetres == 18.5)
         #expect(record.timing?.duration == 2400)
         #expect(record.floorplan == "map-1")
+        #expect(record.cleanedRoomTitle() == nil)
+    }
+    @Test func gen3RoomCleanKeepsTheBoundaryName() throws {
+        let named = Data(#"[{"id":"run-room","robot":"D7-1","persistent_map":"map-1","run":{"status":"done","launched_from":"app","category":4,"mode":1,"navigation_mode":1,"start_at":"2026-11-20T07:00:00Z","end_at":"2026-11-20T07:20:00Z","cleaned_area":8,"boundary_id":"kitchen","boundary_name":"Kitchen"}}]"#.utf8)
+        let record = try #require(try CleaningRecord.gen3Sessions(named, robot: "D7-1").first)
+        #expect(record.cleanedRoomTitle() == "Kitchen")
+        let lookedUp = Data(#"[{"id":"run-id","robot":"D7-1","persistent_map":"map-1","run":{"status":"done","launched_from":"schedule","category":4,"mode":1,"navigation_mode":1,"start_at":"2026-11-20T18:30:00Z","end_at":"2026-11-20T18:50:00Z","cleaned_area":8,"boundaryId":"hall"}}]"#.utf8)
+        let byID = try #require(try CleaningRecord.gen3Sessions(lookedUp, robot: "D7-1").first)
+        let hall = Boundary(id: "hall", name: "Hall", color: nil, type: "polygon", function: "cleaning", vertices: [], enabled: true)
+        #expect(byID.roomTitle(in: [hall]) == "Hall")
+        let house = Data(#"[{"id":"run-house","robot":"D7-1","persistent_map":"map-1","run":{"status":"done","launched_from":"schedule","category":2,"mode":1,"navigation_mode":1,"start_at":"2026-11-20T09:00:00Z","end_at":"2026-11-20T09:40:00Z","cleaned_area":20,"boundary_id":"kitchen","boundary_name":"Kitchen"}}]"#.utf8)
+        let whole = try #require(try CleaningRecord.gen3Sessions(house, robot: "D7-1").first)
+        #expect(whole.cleanedRoomTitle(rooms: [hall]) == nil)
+    }
+    @Test func scheduledRunUsesTheMatchingSavedRoom() throws {
+        let record = try record(start: "2026-11-18T17:30:00Z", end: "2026-11-18T17:50:00Z")
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Rome")!
+        let kitchen = Boundary(id: "kitchen", name: "Kitchen", color: nil, type: "polygon", function: "cleaning", vertices: [], enabled: true)
+        let match = Gen3ScheduleEvent(day: 3, startTime: "18:30", mode: 1, boundaryId: "kitchen")
+        let otherDay = Gen3ScheduleEvent(day: 4, startTime: "18:30", mode: 1, boundaryId: "hall")
+        #expect(record.cleanedRoomTitle(events: [otherDay, match], rooms: [kitchen], calendar: calendar) == "Kitchen")
+        let named = Gen3ScheduleEvent(day: 3, startTime: "18:40", mode: 1, boundaryId: "old", boundaryName: "Cook room")
+        #expect(record.scheduledRoomTitle(events: [named], rooms: [], calendar: calendar) == "Cook room")
+        let far = Gen3ScheduleEvent(day: 3, startTime: "20:00", mode: 1, boundaryId: "kitchen")
+        #expect(record.scheduledRoomTitle(events: [far], rooms: [kitchen], calendar: calendar) == nil)
+    }
+    @Test func historyGroupsByDayAndDropsTheRepeatedYear() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = try #require(CleaningRecord.date("2026-12-14T12:00:00Z"))
+        let today = try record(id: "today", start: "2026-12-14T08:00:00Z", end: "2026-12-14T08:20:00Z")
+        let yesterdayLate = try record(id: "y1", start: "2026-12-13T18:00:00Z", end: "2026-12-13T18:20:00Z")
+        let yesterdayEarly = try record(id: "y2", start: "2026-12-13T07:00:00Z", end: "2026-12-13T07:20:00Z")
+        let october = try record(id: "oct", start: "2026-10-19T08:00:00Z", end: "2026-10-19T08:20:00Z")
+        let lastYear = try record(id: "old", start: "2025-10-19T08:00:00Z", end: "2025-10-19T08:20:00Z")
+        let groups = HistoryDayGroup.grouping([today, yesterdayLate, yesterdayEarly, october, lastYear], calendar: calendar)
+        #expect(groups.map(\.records.count) == [1, 2, 1, 1])
+        #expect(groups[0].title(relativeTo: now, calendar: calendar) == "Today")
+        #expect(groups[1].title(relativeTo: now, calendar: calendar) == "Yesterday")
+        let octoberTitle = groups[2].title(relativeTo: now, calendar: calendar)
+        #expect(!octoberTitle.contains("2026"))
+        #expect(groups[3].title(relativeTo: now, calendar: calendar).contains("2025"))
+        let undated = HistoryDayGroup.grouping([try record(start: "bad")], calendar: calendar)
+        #expect(undated.first?.title(relativeTo: now, calendar: calendar) == "Date unavailable")
     }
     @Test func cancelledRequestsAreNotUserFacingErrors() {
         #expect(RequestFailure.isCancellation(CancellationError()))

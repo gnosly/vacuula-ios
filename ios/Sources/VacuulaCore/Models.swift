@@ -58,7 +58,9 @@ public struct RobotState: Sendable {
     public let charging: Bool
     public let commands: Set<RobotAction>
     public let errors: [String]
-    public init(state: String, action: String, battery: Int?, docked: Bool, charging: Bool, commands: Set<RobotAction>, errors: [String]) {
+    /// Set only while a clean is running or paused. Idle robots keep their last cleaning object, which is not a current room.
+    public let cleaningTarget: CleaningTarget?
+    public init(state: String, action: String, battery: Int?, docked: Bool, charging: Bool, commands: Set<RobotAction>, errors: [String], cleaningTarget: CleaningTarget? = nil) {
         self.state = state
         self.action = action
         self.battery = battery
@@ -66,6 +68,7 @@ public struct RobotState: Sendable {
         self.charging = charging
         self.commands = commands
         self.errors = errors
+        self.cleaningTarget = cleaningTarget
     }
     public var issues: [RobotIssue] { errors.reduce(into: [RobotIssue]()) { items, code in
         if !code.isEmpty && !items.contains(where: { $0.code == code }) { items.append(RobotIssue(code: code)) }
@@ -99,6 +102,7 @@ public struct RobotState: Sendable {
             root = body
         }
         let gen4 = generation == "neato.gen4"
+        let rawAction = gen4 ? nil : root["action"] as? Int
         let details = root["details"] as? [String: Any] ?? [:]
         let available = root[gen4 ? "available_commands" : "availableCommands"] as? [String: Bool] ?? [:]
         guard root["state"] != nil else { throw ClientError.invalidResponse }
@@ -110,10 +114,36 @@ public struct RobotState: Sendable {
         var errors = (root["errors"] as? [[String: Any]] ?? []).compactMap { $0["code"] as? String }
         if !gen4, let error = root["error"] as? String, !error.isEmpty, error != "none" { errors.append(error) }
         if !gen4, let alert = root["alert"] as? String, !alert.isEmpty, alert != "none", !errors.contains(alert) { errors.append(alert) }
+        let activeClean = state == "busy" || state == "paused"
         return RobotState(state: state, action: action, battery: (details["charge"] as? Int).map { min(100, max(0, $0)) },
                           docked: details[gen4 ? "is_docked" : "isDocked"] as? Bool ?? false,
                           charging: details[gen4 ? "is_charging" : "isCharging"] as? Bool ?? false,
-                          commands: Set(keys.filter { available[$0.1] == true }.map(\.0)), errors: errors)
+                          commands: Set(keys.filter { available[$0.1] == true }.map(\.0)), errors: errors,
+                          cleaningTarget: activeClean ? CleaningTarget.decode(root, generation: generation, rawAction: rawAction) : nil)
+    }
+}
+
+/// Where the current clean is happening. A missing room id still means one saved room, not the whole home.
+public enum CleaningTarget: Equatable, Sendable {
+    case home
+    case spot
+    case room(id: String?, name: String?)
+
+    static func decode(_ root: [String: Any], generation: String, rawAction: Int?) -> CleaningTarget? {
+        guard generation != "neato.gen4" else { return nil }
+        let cleaning = root["cleaning"] as? [String: Any] ?? [:]
+        let category = cleaning["category"] as? Int
+        let boundary = cleaning["boundary"] as? [String: Any]
+        let rawID = (cleaning["boundaryId"] as? String) ?? (boundary?["id"] as? String)
+        let id = rawID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let roomID = id?.isEmpty == false ? id : nil
+        let rawName = (cleaning["boundaryName"] as? String) ?? (boundary?["name"] as? String)
+        let name = rawName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let roomName = name?.isEmpty == false ? name : nil
+        if roomID != nil || category == 4 || rawAction == 11 { return .room(id: roomID, name: roomName) }
+        if rawAction == 2 || category == 3 { return .spot }
+        if rawAction == 1 || category == 2 { return .home }
+        return nil
     }
 }
 

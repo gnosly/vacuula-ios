@@ -113,4 +113,54 @@ struct ScheduleTests {
         #expect(try Gen3ScheduleEvent.removing([other, home], index: 1, original: home) == [other])
         #expect(throws: (any Error).self) { try Gen3ScheduleEvent.removing([other, other], index: 0, original: home) }
     }
+
+    @Test func nextCleanIsTheSoonestLaterTime() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let now = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 16, hour: 10, minute: 0)))
+        let rooms = [Boundary(id: "kitchen", name: "Kitchen", color: nil, type: "polygon", function: "cleaning", vertices: [[0, 0], [1, 0], [1, 1]], enabled: true)]
+        let laterToday = Gen3ScheduleEvent(day: 3, startTime: "18:00", mode: 1, boundaryId: "kitchen")
+        let earlierToday = Gen3ScheduleEvent(day: 3, startTime: "09:00", mode: 1)
+        let tomorrow = Gen3ScheduleEvent(day: 4, startTime: "09:00", mode: 1)
+        let next = UpcomingClean.next(gen3: [earlierToday, tomorrow, laterToday], now: now, calendar: calendar, rooms: rooms, roomsReady: true)
+        #expect(next?.line(now: now, calendar: calendar) == "Today 18:00 · Kitchen")
+        let rolled = UpcomingClean.next(gen3: [earlierToday], now: now, calendar: calendar, rooms: [], roomsReady: false)
+        #expect(rolled?.line(now: now, calendar: calendar) == "Wednesday 09:00 · Whole home")
+        let floor = try CleaningSchedule.create(days: [.thu], time: "08:15", mode: "eco", gentle: false, mapID: nil)
+        let gen4 = UpcomingClean.next(gen4: [floor], now: now, calendar: calendar, roomNames: [:], namesReady: false)
+        #expect(gen4?.line(now: now, calendar: calendar) == "Tomorrow 08:15 · Whole home")
+        var disabled = floor
+        disabled.enabled = false
+        #expect(UpcomingClean.next(gen4: [disabled], now: now, calendar: calendar, roomNames: [:], namesReady: false) == nil)
+    }
+
+    @Test func schedulesAreListedFromMondayThenByTime() {
+        let events = [
+            Gen3ScheduleEvent(day: 0, startTime: "09:00", mode: 1),
+            Gen3ScheduleEvent(day: 1, startTime: "18:00", mode: 1),
+            Gen3ScheduleEvent(day: 1, startTime: "08:00", mode: 2)
+        ]
+        #expect(ScheduleListOrder.gen3Indexes(events) == [2, 1, 0])
+        let friday = CleaningSchedule(days: [.fri], time: "07:00", command: .null)
+        let monday = CleaningSchedule(days: [.mon], time: "22:00", command: .null)
+        let weekend = CleaningSchedule(days: [.sun, .mon], time: "06:00", command: .null)
+        #expect(ScheduleListOrder.gen4Indexes([friday, monday, weekend]) == [2, 1, 0])
+    }
+
+    @Test func italianHolidaysIncludeEasterMondayAndSkipTheNextClean() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let holidays = HolidayCalendar(region: .italy)
+        let christmas = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 8)))
+        let easterMonday = try #require(calendar.date(from: DateComponents(year: 2026, month: 4, day: 6, hour: 8)))
+        let ordinary = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 24, hour: 8)))
+        #expect(holidays.holidayName(on: christmas, calendar: calendar) == "Christmas")
+        #expect(holidays.holidayName(on: easterMonday, calendar: calendar) == "Easter Monday")
+        #expect(holidays.holidayName(on: ordinary, calendar: calendar) == nil)
+        let friday = Gen3ScheduleEvent(day: 5, startTime: "18:00", mode: 1)
+        let skipped = UpcomingClean.next(gen3: [friday], now: christmas, calendar: calendar, rooms: [], roomsReady: false, holidays: holidays)
+        #expect(skipped?.line(now: christmas, calendar: calendar) == "Friday 18:00 · Whole home")
+        #expect(calendar.component(.day, from: try #require(skipped?.date)) == 8)
+        #expect(calendar.component(.month, from: try #require(skipped?.date)) == 1)
+    }
 }

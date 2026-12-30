@@ -75,8 +75,8 @@ final class VacuulaUITests: XCTestCase {
         for _ in 0..<3 { if recent.isHittable { break }; app.swipeUp() }
         XCTAssertTrue(recent.waitForExistence(timeout: 5))
         XCTAssertTrue(recent.label.contains("Schedule"))
-        XCTAssertTrue(recent.label.contains("sq ft"))
-        XCTAssertTrue(recent.label.contains("min"))
+        XCTAssertTrue(recent.label.contains("Cancelled"))
+        XCTAssertFalse(recent.label.contains("sq ft"))
         capture("Home Recent Cleans")
         app.tabBars.buttons["Schedule"].tap()
         XCTAssertTrue(app.buttons["add-schedule"].waitForExistence(timeout: 5))
@@ -122,7 +122,12 @@ final class VacuulaUITests: XCTestCase {
         app.tabBars.buttons["History"].tap()
         let complete = app.buttons["cleaning-record-preview-done"]
         XCTAssertTrue(complete.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts["Cancelled · Schedule"].exists)
+        XCTAssertTrue(complete.label.contains("Schedule"))
+        XCTAssertFalse(complete.label.contains("Completed"))
+        let cancelled = app.buttons["cleaning-record-preview-cancelled"]
+        XCTAssertTrue(cancelled.waitForExistence(timeout: 5))
+        XCTAssertTrue(cancelled.label.contains("Cancelled"))
+        XCTAssertTrue(cancelled.label.contains("Schedule"))
         capture("Cleaning History")
         XCTAssertFalse(app.buttons["expected-area-button"].exists)
         complete.tap()
@@ -150,13 +155,13 @@ final class VacuulaUITests: XCTestCase {
         XCTAssertTrue(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Selected"), object: monday)], timeout: 5) == .completed)
         XCTAssertTrue(app.buttons["save-schedule"].isEnabled)
         app.buttons["save-schedule"].tap()
-        XCTAssertTrue(app.buttons["Edit"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["edit-schedule"].waitForExistence(timeout: 5))
         capture("Schedule Created")
-        app.buttons["Edit"].tap()
+        app.buttons["edit-schedule"].tap()
         app.buttons["schedule-day-tue"].tap()
         app.buttons["save-schedule"].tap()
         XCTAssertTrue(app.staticTexts["Mon, Tue"].waitForExistence(timeout: 5))
-        app.buttons["Edit"].tap()
+        app.buttons["edit-schedule"].tap()
         let remove = app.buttons["delete-schedule"]
         XCTAssertTrue(remove.waitForExistence(timeout: 5))
         for _ in 0..<6 where !remove.isHittable { app.swipeUp() }
